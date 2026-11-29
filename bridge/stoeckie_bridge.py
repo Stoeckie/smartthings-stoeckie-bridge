@@ -84,7 +84,7 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 
-VERSION = "2026-11-29i"
+VERSION = "2026-11-29j"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -7737,6 +7737,12 @@ def heatplan_card(status: str = "") -> str:
             if src["kind"] == "etesync" else "a calendar link is saved" + (" (with login)" if src.get("username") else "")
         if HEATPLAN_CAL.get("error"):
             state += ", last read failed: " + html.escape(str(HEATPLAN_CAL["error"]))
+    hp = heatplan_cfg() or {"options": {}}
+    cw = raw.get("calendar_words") if isinstance(raw.get("calendar_words"), dict) else {}
+    words = "".join(
+        f"<li><b>{html.escape(opt)}</b>: " + html.escape(", ".join(
+            dict.fromkeys(str(w).strip().lower() for w in [opt, *(cw.get(opt) if isinstance(cw.get(opt), list) else [])]
+                          if str(w).strip()))) + "</li>" for opt in hp["options"])
     try:
         import etebase  # noqa: F401
         ete = ""
@@ -7744,8 +7750,10 @@ def heatplan_card(status: str = "") -> str:
         ete = " (not installed in this bridge)"
     return ('<div class="card"><h3 id="heatplan">Heat plan calendar (optional)</h3>'
             + status + f'<p>{html.escape(str(raw.get("name") or "Heat plan"))}: {state}.</p>'
-            '<p>An appointment with the name of an option in its title picks that option for that day; a pick made by hand '
-            'that day wins. Links and logins are stored in config.json and never shown or logged.</p>'
+            '<p>An appointment with one of these words in its title picks that option for that day (whole words, capitals '
+            'do not matter):</p><ul>' + words + '</ul>'
+            '<p>A pick made by hand that day wins. More words: "calendar_words" under "heat_plan" in config.json. '
+            'Links and logins are stored in config.json and never shown or logged.</p>'
             '<ul><li>Outlook: Settings, Calendar, Shared calendars, Publish a calendar, ICS link.</li>'
             '<li>Google: Settings of the calendar, Integrate calendar, Secret address in iCal format.</li>'
             '<li>Nextcloud: share link of the calendar with ?export behind it, or the calendar address '

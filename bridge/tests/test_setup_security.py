@@ -198,6 +198,7 @@ def test_heatplan_calendar_link():
         assert sb.load_config()["heat_plan"]["calendar"] == {"kind": "ics", "url": "https://x.example/zq9hidden/a.ics"}
         page = await (await c.get("/setup")).text()
         assert "a calendar link is saved" in page and "zq9hidden" not in page       # the link is never shown
+        assert "<li><b>Fire</b>: fire</li>" in page
         assert (await post(url="", username="me", password="zq9pw")).status == 302   # empty link keeps it, login added
         cal = sb.load_config()["heat_plan"]["calendar"]
         assert cal["url"].endswith("a.ics") and cal["username"] == "me" and cal["password"] == "zq9pw"
