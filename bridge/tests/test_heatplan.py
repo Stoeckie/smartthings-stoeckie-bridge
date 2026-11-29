@@ -79,7 +79,7 @@ END:VCALENDAR
 def test_calendar():
     import datetime as dt
     h = sb.heatplan_cfg(CFG)
-    words = {"Fire": ["stoken", "haard"]}
+    words = {"Fire": ["stoken", "haard", "fire"]}
 
     def picks(y, m, d):
         return sb.heatplan_cal_picks(h, words, ICS, dt.date(y, m, d))
@@ -90,6 +90,9 @@ def test_calendar():
     assert picks(2026, 11, 23) == {"2026-11-24": "Fire"}                       # 20, 22, 24: three times
     assert picks(2026, 11, 25) == {}                                            # the count is used up
     assert picks(2027, 1, 1) == {}                                              # after until
+    assert sb.heatplan_words("Fire", None) == ["fire"] and sb.heatplan_words("Fire", {"Fire": ["Haard", " "]}) == ["haard"]
+    assert sb.heatplan_cal_picks(h, {"Fire": ["haard"]}, ICS, dt.date(2026, 11, 20)) == {"2026-11-20": "Fire", "2026-11-21": "Fire"}
+    assert sb.heatplan_cal_picks(h, {"Fire": ["haard"]}, ICS, dt.date(2026, 11, 23)) == {}      # "Fire" itself no longer counts
     assert sb.heatplan_cal_url_ok("https://outlook.office365.com/owa/calendar/x/y/calendar.ics")
     assert sb.heatplan_cal_url_ok("webcal://example.org/a.ics") and not sb.heatplan_cal_url_ok("http://example.org/a.ics")
     assert not sb.heatplan_cal_url_ok("file:///etc/passwd")
@@ -130,4 +133,4 @@ def test_calendar_sources(monkeypatch):
     text = sb.etesync_ics("https://e", "SESSION", "home")
     assert sb.heatplan_cal_picks(h, {"Fire": ["haard"]}, text, dt.date(2026, 11, 10)) == {"2026-11-10": "Fire"}
     text = sb.etesync_ics("https://e", "SESSION")
-    assert sb.heatplan_cal_picks(h, {"Fire": ["haard"]}, text, dt.date(2026, 11, 10)) == {"2026-11-10": "Fire", "2026-11-11": "Fire"}
+    assert sb.heatplan_cal_picks(h, {"Fire": ["haard", "fire"]}, text, dt.date(2026, 11, 10)) == {"2026-11-10": "Fire", "2026-11-11": "Fire"}

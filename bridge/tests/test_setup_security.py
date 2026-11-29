@@ -189,7 +189,7 @@ def test_heatplan_calendar_link():
 
         async def post(**data):
             return await c.post("/setup", data={"section": "heatplan_calendar", **data}, headers=o, allow_redirects=False)
-        assert "Heat plan calendar" not in await (await c.get("/setup")).text()
+        assert 'id="heatplan"' not in await (await c.get("/setup")).text()
         assert (await post(url="https://x.example/a.ics")).status == 400            # no heat plan
         sb.save_config({"heat_plan": {"device": "Floor", "options": {"Fire": 19}}})
         assert (await post(url="http://x.example/a.ics")).status == 400
@@ -197,17 +197,17 @@ def test_heatplan_calendar_link():
         assert (await post(url="webcal://x.example/zq9hidden/a.ics")).status == 302
         assert sb.load_config()["heat_plan"]["calendar"] == {"kind": "ics", "url": "https://x.example/zq9hidden/a.ics"}
         page = await (await c.get("/setup")).text()
-        assert "a calendar link is saved" in page and "zq9hidden" not in page       # the link is never shown
-        assert "<li><b>Fire</b>: fire</li>" in page
+        assert "Reads a calendar link." in page and "zq9hidden" not in page       # the link is never shown
+        assert 'name="w_0" value="fire"' in page
         r = await c.post("/setup", data={"section": "heatplan_words", "w_0": " Stoken, haard ,stoken,"}, headers=o, allow_redirects=False)
         assert r.status == 302 and sb.load_config()["heat_plan"]["calendar_words"] == {"Fire": ["stoken", "haard"]}
         page = await (await c.get("/setup")).text()
-        assert "<li><b>Fire</b>: fire, stoken, haard</li>" in page and 'name="w_0" value="stoken, haard"' in page
+        assert 'name="w_0" value="stoken, haard"' in page   # "fire" is gone
         assert (await post(url="", username="me", password="zq9pw")).status == 302   # empty link keeps it, login added
         cal = sb.load_config()["heat_plan"]["calendar"]
         assert cal["url"].endswith("a.ics") and cal["username"] == "me" and cal["password"] == "zq9pw"
         page = await (await c.get("/setup")).text()
-        assert "(with login)" in page and "zq9pw" not in page
+        assert "with login." in page and "zq9pw" not in page
         r = await post(kind="etesync", server="https://e.example", username="me", password="")
         assert r.status == 400 and "the password" in await r.text() and "user name" not in await r.text()
         assert (await post(kind="etesync", server="e x", username="me", password="p")).status == 400
@@ -222,7 +222,7 @@ def test_heatplan_calendar_link():
         assert sb.load_config()["heat_plan"]["calendar"] == {"kind": "etesync", "server": "https://e.example",
                                                              "session": "SESSION", "name": "Home"}
         assert seen == {"server": "https://e.example", "user": "me"}
-        assert 'EteSync calendar "Home"' in await (await c.get("/setup")).text()
+        assert 'Reads EteSync, calendar "Home".' in await (await c.get("/setup")).text()
         assert (await post(clear="1")).status == 302 and "calendar" not in sb.load_config()["heat_plan"]
         sb.save_config({})
         await c.close()
@@ -246,6 +246,15 @@ def test_every_part_is_in_the_overview():
         assert r.status == 302 and sb.load_config()["claude"] == {"history": True, "history_max_gb": 10}
         r = await c.post("/setup", data={"section": "history", "max_gb": "x"}, headers=o, allow_redirects=False)
         assert sb.load_config()["claude"] == {"history": False, "history_max_gb": 10}
+        r = await c.post("/setup", data={"section": "heatplan_plan", "device": "Floor 2", "from": "14:00", "until": "23:30", "sp_0": "18,5"},
+                         headers=o, allow_redirects=False)
+        assert r.status == 302 and sb.load_config()["heat_plan"] == {"device": "Floor 2", "options": {"Fire": 18.5}, "from": "14:00", "until": "23:30"}
+        r = await c.post("/setup", data={"section": "heatplan_plan", "device": "Floor 2", "from": "x", "until": "23:30"}, headers=o, allow_redirects=False)
+        assert r.status == 400
+        page = await (await c.get("/setup")).text()
+        assert page.index('id="tuya"') < page.index('id="heatplan"') < page.index('id="velux"')    # card order = overview order
+        order = re.findall(r'<a class="item[^"]*" href="#([^"]+)"', page)
+        assert order == [x for x in re.findall(r'<h3 id="([^"]+)"', page)]
         r = await c.post("/setup", data={"section": "newdevices", "enabled": "1"}, headers=o, allow_redirects=False)
         assert r.status == 302 and sb.load_config()["claude"]["notify_new_devices"] is True
         r = await c.post("/setup", data={"section": "newdevices"}, headers=o, allow_redirects=False)

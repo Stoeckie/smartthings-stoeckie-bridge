@@ -84,7 +84,7 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 
-VERSION = "2026-11-29k"
+VERSION = "2026-11-29m"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -4743,7 +4743,7 @@ local. Keys stay in config.json and are never shown here.</p>
 <form method="post"><input type="hidden" name="section" value="tuya_fetch">
 <button type="submit">Fetch devices again (new device, new key after a reset)</button></form>
 <p class="top"><a href="#top">Back to the overview</a></p></div>
-<h2 class="g">Home</h2>
+{heatplan_card}<h2 class="g">Home</h2>
 <div class="card"><h3 id="velux">VELUX ACTIVE departure mode (optional)</h3>
 {st_velux}
 <p>To lock and unlock (departure mode: all windows and blinds blocked) from SmartThings.
@@ -4779,7 +4779,7 @@ Open-Meteo everywhere else. Also available on the Buienradar device in SmartThin
 <label>Rain from (mm/h)</label><input name="threshold" value="{rain_thr}">
 <button type="submit">Save rain radar</button></form>
 <p class="top"><a href="#top">Back to the overview</a></p></div>
-{heatplan_card}<h2 class="g">Appliances</h2>
+{home_cards}<h2 class="g">Appliances</h2>
 <div class="card"><h3 id="aeg">AEG / Electrolux dryer</h3>
 {st_aeg}
 <p>On <b>developer.electrolux.one</b> (sign in with your AEG / Electrolux account) create an API key and generate
@@ -5193,7 +5193,7 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
             try:
                 hb = history_open().brief()
                 summary = f"on, {hb['size_mb']} MB of {history_max_bytes(cfg) / 1024 ** 3:g} GB"
-                lines = [f"From {hb['oldest'] or '-'} to {hb['newest'] or '-'}"]
+                lines = [f"From {hb['oldest']} to {hb['newest']}" if hb["oldest"] else "No events yet"]
             except Exception as ex:  # noqa: BLE001
                 summary, lines = "error", [str(ex)[:120]]
         else:
@@ -5332,8 +5332,8 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
                 .replace("{rain_p_openmeteo}", " selected" if rb.get("provider") == "openmeteo" else "")
                 .replace("{rain_radius}", html.escape(str(rb.get("radius_m", int(float(rb.get("radius_km") or 0) * 1000)))))
                 .replace("{rain_thr}", html.escape(str(rb.get("threshold", RAIN_THRESHOLD))))
-                .replace("{heatplan_card}", heatplan_card(blocks.get("heatplan", "")) + history_card(blocks.get("history", ""))
-                         + newdevices_card(blocks.get("newdevices", "")))
+                .replace("{heatplan_card}", heatplan_card(blocks.get("heatplan", "")))
+                .replace("{home_cards}", history_card(blocks.get("history", "")) + newdevices_card(blocks.get("newdevices", "")))
                 .replace("{velux_ip}", html.escape(str((load_config().get("velux") or {}).get("gateway_ip", ""))))
                 .replace("{tuya_saved}", html.escape(tuya_saved))
                 .replace("{echo_domains}", "".join(
@@ -5451,6 +5451,25 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
                 c["history_max_gb"] = 10
             save_config(cfg)
             log.info("[setup] local history %s, limit %s GB", "on" if c["history"] else "off", c["history_max_gb"])
+        elif section == "heatplan_plan":
+            hp = heatplan_cfg(cfg)
+            if not hp:
+                return web.Response(status=400, text="there is no heat_plan in config.json")
+            h = cfg["heat_plan"]
+            dev = str(form.get("device", "")).strip()[:80]
+            frm, until = str(form.get("from", "")).strip()[:5], str(form.get("until", "")).strip()[:5]
+            if not dev or not re.fullmatch(r"\d{1,2}:\d{2}", frm) or not re.fullmatch(r"\d{1,2}:\d{2}", until):
+                return web.Response(status=400, text="enter the thermostat and both times (hh:mm)")
+            opts: dict[str, float | None] = {}
+            for i, opt in enumerate(hp["options"]):
+                v = str(form.get(f"sp_{i}", "")).strip().replace(",", ".")
+                try:
+                    opts[opt] = max(5.0, min(30.0, float(v))) if v else None
+                except ValueError:
+                    return web.Response(status=400, text=f"the temperature for {opt} is not a number")
+            h.update({"device": dev, "from": frm, "until": until, "options": opts})
+            save_config(cfg)
+            log.info("[setup] heat plan saved")
         elif section == "heatplan_words":
             hp = heatplan_cfg(cfg)
             if not hp:
@@ -7617,14 +7636,19 @@ def ics_on(ev: dict[str, Any], day: dt.date) -> bool:
     return False
 
 
+def heatplan_words(opt: str, words: Any) -> list[str]:
+    """The title words of an option: its list in calendar_words, or without one the name of the option."""
+    got = (words or {}).get(opt) if isinstance(words, dict) else None
+    got = [str(w).strip().lower() for w in got if str(w).strip()] if isinstance(got, list) else []
+    return list(dict.fromkeys(got)) or [opt.lower()]
+
+
 def heatplan_cal_picks(h: dict[str, Any], words: Any, text: str, today: dt.date) -> dict[str, str]:
     """{"YYYY-MM-DD": option} for today and tomorrow from the ICS text."""
     look: list[tuple[str, str]] = []
     for opt in h["options"]:
-        extra = (words or {}).get(opt) if isinstance(words, dict) else None
-        for w in [opt, *(extra if isinstance(extra, list) else [])]:
-            if str(w).strip():
-                look.append((_norm(w), opt))
+        for w in heatplan_words(opt, words):
+            look.append((_norm(w), opt))
     events = ics_events(text)
     picks: dict[str, str] = {}
     for day in (today, today + dt.timedelta(days=1)):
@@ -7735,66 +7759,78 @@ def newdevices_card(status: str = "") -> str:
             '<form method="post"><input type="hidden" name="section" value="newdevices">'
             f'<label><input type="checkbox" name="enabled" value="1" style="width:auto"{" checked" if on else ""}> '
             'Tell me about new devices</label>'
-            '<button type="submit">Save</button></form>'
+            '<button type="submit">Save notification</button></form>'
             '<p class="top"><a href="#top">Back to the overview</a></p></div>\n')
 
 
 def heatplan_card(status: str = "") -> str:
     raw = load_config().get("heat_plan")
-    if not isinstance(raw, dict) or not heatplan_cfg():
+    hp = heatplan_cfg()
+    if not isinstance(raw, dict) or not hp:
         return ""
     src = heatplan_cal_source(raw)
-    state = "no calendar"
-    if src:
-        state = "EteSync" + (f' calendar "{html.escape(src["name"])}"' if src.get("name") else ", all calendars") \
-            if src["kind"] == "etesync" else "a calendar link is saved" + (" (with login)" if src.get("username") else "")
-        if HEATPLAN_CAL.get("error"):
-            state += ", last read failed: " + html.escape(str(HEATPLAN_CAL["error"]))
-    hp = heatplan_cfg() or {"options": {}}
-    cw = raw.get("calendar_words") if isinstance(raw.get("calendar_words"), dict) else {}
-    words = "".join(
-        f"<li><b>{html.escape(opt)}</b>: " + html.escape(", ".join(
-            dict.fromkeys(str(w).strip().lower() for w in [opt, *(cw.get(opt) if isinstance(cw.get(opt), list) else [])]
-                          if str(w).strip()))) + "</li>" for opt in hp["options"])
-    fields = "".join(
-        f'<label>Extra words for {html.escape(opt)} (commas between them; the name itself always counts)</label>'
-        f'<input name="w_{i}" value="' + html.escape(", ".join(str(w) for w in (cw.get(opt) if isinstance(cw.get(opt), list) else [])))
-        + '">' for i, opt in enumerate(hp["options"]))
+    kind = src["kind"] if src else ""
+    cw = raw.get("calendar_words")
     try:
         import etebase  # noqa: F401
         ete = ""
     except Exception:  # noqa: BLE001
         ete = " (not installed in this bridge)"
-    return ('<div class="card"><h3 id="heatplan">Heat plan calendar (optional)</h3>'
-            + status + f'<p>{html.escape(str(raw.get("name") or "Heat plan"))}: {state}.</p>'
-            '<p>An appointment with one of these words in its title picks that option for that day (whole words, capitals '
-            'do not matter):</p><ul>' + words + '</ul>'
-            '<form method="post"><input type="hidden" name="section" value="heatplan_words">' + fields +
-            '<button type="submit">Save words</button></form>'
-            '<p>A pick made by hand that day wins. Links and logins are stored in config.json and never shown or logged.</p>'
-            '<ul><li>Outlook: Settings, Calendar, Shared calendars, Publish a calendar, ICS link.</li>'
-            '<li>Google: Settings of the calendar, Integrate calendar, Secret address in iCal format.</li>'
-            '<li>Nextcloud: share link of the calendar with ?export behind it, or the calendar address '
-            '(.../remote.php/dav/calendars/USER/CALENDAR?export) with user name and app password.</li>'
-            '<li>EteSync: server, user name and password; only the session is kept, not the password.</li></ul>'
-            '<h4>Calendar link (Outlook, Google, Nextcloud, any ICS)</h4>'
-            '<form method="post"><input type="hidden" name="section" value="heatplan_calendar">'
-            '<input type="hidden" name="kind" value="ics">'
-            '<label>Link (leave empty to keep the saved one)</label>'
-            '<input name="url" type="password" autocomplete="off" placeholder="https://.../calendar.ics">'
-            '<label>User name (only when the link needs a login)</label><input name="username" autocomplete="off">'
-            '<label>Password (only when the link needs a login)</label><input name="password" type="password" autocomplete="off">'
-            '<button type="submit">Save calendar link</button></form>'
-            f'<h4>EteSync{ete}</h4>'
-            '<form method="post"><input type="hidden" name="section" value="heatplan_calendar">'
-            '<input type="hidden" name="kind" value="etesync">'
-            '<label>Server (empty = etebase.com)</label><input name="server" placeholder="https://etesync.example.org">'
-            '<label>User name</label><input name="username" autocomplete="off" required>'
-            '<label>Password</label><input name="password" type="password" autocomplete="off" required>'
-            '<label>Calendar name (empty = all calendars)</label><input name="name">'
-            '<button type="submit">Log in to EteSync</button></form>'
-            '<form method="post"><input type="hidden" name="section" value="heatplan_calendar">'
-            '<input type="hidden" name="clear" value="1"><button type="submit" class="sec">Remove the saved calendar</button></form>'
+    if not src:
+        state = "No calendar yet."
+    elif kind == "etesync":
+        state = "Reads EteSync" + (f', calendar "{html.escape(src["name"])}".' if src.get("name") else ", all calendars.")
+    else:
+        state = "Reads a calendar link" + (" with login." if src.get("username") else ".")
+    if src and HEATPLAN_CAL.get("error"):
+        state += " Last read failed: " + html.escape(str(HEATPLAN_CAL["error"])) + "."
+
+    def step(title: str, body: str, active: bool = False, is_open: bool = False) -> str:
+        return (f'<div class="step{" active" if active else ""}"><details{" open" if is_open else ""}>'
+                f'<summary style="font-weight:600">{title}{" (in use)" if active else ""}</summary>{body}</details></div>')
+    fields = "".join(
+        f'<label>{html.escape(opt)}</label><input name="w_{i}" value="'
+        + html.escape(", ".join(heatplan_words(opt, cw))) + '" required>' for i, opt in enumerate(hp["options"]))
+    words = step("Calendar: words in the title", '<form method="post"><input type="hidden" name="section" value="heatplan_words">'
+                 + fields + '<p class="hint">Commas between the words. Whole words, capitals do not matter.</p>'
+                 '<button type="submit">Save words</button></form>')
+    link = step("Calendar: link", '<p class="hint">Outlook: Settings, Calendar, Shared calendars, Publish a calendar, ICS '
+                'link.<br>Google: settings of the calendar, Secret address in iCal format.<br>Nextcloud: share link of the '
+                'calendar with ?export behind it. For a private calendar: its address with ?export, user name and app '
+                'password.</p>'
+                '<form method="post"><input type="hidden" name="section" value="heatplan_calendar">'
+                '<input type="hidden" name="kind" value="ics">'
+                '<label>Link' + (" (empty keeps the saved one)" if kind == "ics" else "") + '</label>'
+                '<input name="url" type="password" autocomplete="off" placeholder="https://.../calendar.ics">'
+                '<label>User name (optional)</label><input name="username" autocomplete="off">'
+                '<label>Password (optional)</label><input name="password" type="password" autocomplete="off">'
+                '<button type="submit">Save link</button></form>', active=kind == "ics")
+    etes = step("Calendar: EteSync" + ete, '<p class="hint">Only the session is kept, not the password.</p>'
+                '<form method="post"><input type="hidden" name="section" value="heatplan_calendar">'
+                '<input type="hidden" name="kind" value="etesync">'
+                '<label>Server (empty for etebase.com)</label><input name="server" placeholder="https://etesync.example.org">'
+                '<label>User name</label><input name="username" autocomplete="off" required>'
+                '<label>Password</label><input name="password" type="password" autocomplete="off" required>'
+                '<label>Calendar name (empty for all)</label><input name="name">'
+                '<button type="submit">Log in</button></form>', active=kind == "etesync")
+    def hm(m: int) -> str:
+        return f"{m // 60:02d}:{m % 60:02d}"
+    plan = step("Thermostat and times", '<form method="post"><input type="hidden" name="section" value="heatplan_plan">'
+                f'<label>Thermostat (name in SmartThings)</label><input name="device" value="{html.escape(hp["device"])}" required>'
+                f'<label>From</label><input name="from" type="time" value="{hm(hp["from"])}" required>'
+                f'<label>Until (then the thermostat gets its own temperature back)</label>'
+                f'<input name="until" type="time" value="{hm(hp["until"])}" required>'
+                + "".join(f'<label>Temperature for {html.escape(opt)} (empty = leave the thermostat alone)</label>'
+                          f'<input name="sp_{i}" type="number" step="0.5" min="5" max="30" value="{"" if v is None else f"{v:g}"}">'
+                          for i, (opt, v) in enumerate(hp["options"].items()))
+                + '<button type="submit">Save plan</button></form>')
+    remove = ('<form method="post"><input type="hidden" name="section" value="heatplan_calendar">'
+              '<input type="hidden" name="clear" value="1"><button type="submit">Remove the calendar</button></form>') if src else ""
+    return ('<div class="card" style="overflow-wrap:anywhere"><h3 id="heatplan">' + html.escape(hp["name"]) + ' (heat plan)</h3>'
+            + status + '<p>A pick list in the SmartThings app. An option with a temperature sets the thermostat to it '
+            'between the two times.</p>' + plan +
+            f'<p>A calendar can pick for you: an appointment with one of the words below in its title picks that option '
+            f'for that day. A pick made by hand that day wins. {state}</p>' + words + link + etes + remove +
             '<p class="top"><a href="#top">Back to the overview</a></p></div>\n')
 
 
