@@ -84,7 +84,7 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 
-VERSION = "2026-11-29e"
+VERSION = "2026-11-29f"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -5399,16 +5399,40 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
             h = cfg.get("heat_plan")
             if not isinstance(h, dict):
                 return web.Response(status=400, text="there is no heat_plan in config.json")
-            url = str(form.get("url", "")).strip()
-            if url and not heatplan_cal_url_ok(url):
-                return web.Response(status=400, text="the link has to start with https:// (or webcal://)")
-            if url:
-                h["calendar_url"] = "https://" + url.split("://", 1)[1]
-            elif form.get("clear"):
-                h.pop("calendar_url", None)
+            h.pop("calendar_url", None)
+            kind = str(form.get("kind", "ics"))
+            if form.get("clear"):
+                h.pop("calendar", None)
+                note = "removed"
+            elif kind == "etesync":
+                server = str(form.get("server", "")).strip() or "https://api.etebase.com"
+                user, pw = str(form.get("username", "")).strip(), str(form.get("password", ""))
+                if not re.fullmatch(r"https?://[A-Za-z0-9.\-\[\]:]+(/\S*)?", server) or not user or not pw:
+                    return web.Response(status=400, text="enter the server (https://...), the user name and the password")
+                try:
+                    session = await asyncio.to_thread(etesync_login, server, user, pw)
+                except Exception as ex:  # noqa: BLE001
+                    return web.Response(status=400, text="EteSync login failed: " + str(ex)[:200])
+                h["calendar"] = {"kind": "etesync", "server": server, "session": session,
+                                 "name": str(form.get("name", "")).strip()[:80]}
+                note = "EteSync login saved"
+            else:
+                url = str(form.get("url", "")).strip()
+                old = h.get("calendar") if isinstance(h.get("calendar"), dict) and h["calendar"].get("kind") == "ics" else {}
+                if url and not heatplan_cal_url_ok(url):
+                    return web.Response(status=400, text="the link has to start with https:// (or webcal://)")
+                if not url and not old.get("url"):
+                    return web.Response(status=400, text="enter the calendar link")
+                new = {"kind": "ics", "url": ("https://" + url.split("://", 1)[1]) if url else old["url"]}
+                user = str(form.get("username", "")).strip()
+                if user:
+                    new["username"] = user
+                    new["password"] = str(form.get("password", "")) or old.get("password", "")
+                h["calendar"] = new
+                note = "link saved"
             save_config(cfg)
             HEATPLAN_CAL.update(fetched=0.0, error=None, picks={})
-            log.info("[setup] heat plan calendar link %s", "saved" if url else ("removed" if form.get("clear") else "unchanged"))
+            log.info("[setup] heat plan calendar: %s", note)
         elif section == "buienradar":
             b = cfg.setdefault("buienradar", {})
             v = {k: form.get(k, "") for k in ("postcode", "housenumber", "address", "location", "radius_m", "threshold",
@@ -7538,21 +7562,74 @@ def heatplan_cal_picks(h: dict[str, Any], words: Any, text: str, today: dt.date)
     return picks
 
 
+def heatplan_cal_source(raw: dict[str, Any]) -> dict[str, Any] | None:
+    c = raw.get("calendar")
+    if isinstance(c, dict) and c.get("kind") == "etesync" and c.get("session") and c.get("server"):
+        return c
+    if isinstance(c, dict) and c.get("kind") == "ics" and c.get("url"):
+        return c
+    if raw.get("calendar_url"):                                # 2026-11-29e
+        return {"kind": "ics", "url": raw["calendar_url"]}
+    return None
+
+
+def etesync_login(server: str, user: str, password: str) -> str:
+    """Log in once; what is kept is the session EteSync hands out, not the password."""
+    import etebase
+    client = etebase.Client("stoeckie-bridge", server)
+    return etebase.Account.login(client, user, password).save(None)
+
+
+def etesync_ics(server: str, session: str, name: str = "") -> str:
+    """Every appointment of the EteSync calendars (or of the one with this name) as one ICS text."""
+    import etebase
+    account = etebase.Account.restore(etebase.Client("stoeckie-bridge", server), session, None)
+    cols = account.get_collection_manager()
+    out: list[str] = []
+    stoken, n = None, 0
+    while n < 50:
+        n += 1
+        page = cols.list("etebase.vevent", etebase.FetchOptions().stoken(stoken))
+        for col in page.data:
+            meta = col.meta if isinstance(col.meta, dict) else {}
+            if col.deleted or (name and _norm(meta.get("name")) != _norm(name)):
+                continue
+            items = cols.get_item_manager(col)
+            it_stoken, m = None, 0
+            while m < 200:
+                m += 1
+                ipage = items.list(etebase.FetchOptions().stoken(it_stoken).limit(200))
+                for item in ipage.data:
+                    if not item.deleted:
+                        out.append(bytes(item.content).decode("utf-8", "replace"))
+                it_stoken = ipage.stoken
+                if ipage.done:
+                    break
+        stoken = page.stoken
+        if page.done:
+            break
+    return "BEGIN:VCALENDAR\n" + "\n".join(out) + "\nEND:VCALENDAR\n"
+
+
 async def heatplan_cal_refresh(h: dict[str, Any]) -> None:
     raw = load_config().get("heat_plan") or {}
-    url = raw.get("calendar_url")
-    if not url:
+    src = heatplan_cal_source(raw)
+    if not src:
         HEATPLAN_CAL.update(picks={}, error=None)
         return
     if time.time() - HEATPLAN_CAL["fetched"] < HEATPLAN_CAL_EVERY:
         return
     HEATPLAN_CAL["fetched"] = time.time()
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
-            async with session.get(url, allow_redirects=False) as r:
-                if r.status != 200:
-                    raise RuntimeError(f"HTTP {r.status}")
-                text = (await r.content.read(8 * 1024 * 1024)).decode("utf-8", "replace")
+        if src["kind"] == "etesync":
+            text = await asyncio.wait_for(asyncio.to_thread(etesync_ics, src["server"], src["session"], src.get("name") or ""), 120)
+        else:
+            auth = aiohttp.BasicAuth(src["username"], src.get("password") or "") if src.get("username") else None
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
+                async with session.get(src["url"], allow_redirects=False, auth=auth) as r:
+                    if r.status != 200:
+                        raise RuntimeError(f"HTTP {r.status}")
+                    text = (await r.content.read(8 * 1024 * 1024)).decode("utf-8", "replace")
         if "BEGIN:VCALENDAR" not in text:
             raise RuntimeError("not a calendar")
         HEATPLAN_CAL.update(picks=heatplan_cal_picks(h, raw.get("calendar_words"), text, dt.date.today()), error=None)
@@ -7565,19 +7642,39 @@ def heatplan_card() -> str:
     raw = load_config().get("heat_plan")
     if not isinstance(raw, dict) or not heatplan_cfg():
         return ""
-    state = "a link is saved" if raw.get("calendar_url") else "no link"
-    if raw.get("calendar_url") and HEATPLAN_CAL.get("error"):
-        state += ", last read failed: " + html.escape(str(HEATPLAN_CAL["error"]))
+    src = heatplan_cal_source(raw)
+    state = "no calendar"
+    if src:
+        state = "EteSync" + (f' calendar "{html.escape(src["name"])}"' if src.get("name") else ", all calendars") \
+            if src["kind"] == "etesync" else "a calendar link is saved" + (" (with login)" if src.get("username") else "")
+        if HEATPLAN_CAL.get("error"):
+            state += ", last read failed: " + html.escape(str(HEATPLAN_CAL["error"]))
+    try:
+        import etebase  # noqa: F401
+        ete = ""
+    except Exception:  # noqa: BLE001
+        ete = " (not installed in this bridge)"
+    ics = ' selected' if not src or src["kind"] == "ics" else ""
     return ('<div class="card"><h3 id="heatplan">Heat plan calendar (optional)</h3>'
             f'<p>{html.escape(str(raw.get("name") or "Heat plan"))}: {state}.</p>'
-            '<p>A published calendar link (ICS). An appointment with the name of an option in its title picks that option '
-            'for that day; a pick made by hand that day wins. The link is a secret: it is stored in config.json and never '
-            'shown or logged.</p>'
+            '<p>An appointment with the name of an option in its title picks that option for that day; a pick made by hand '
+            'that day wins. Links and logins are stored in config.json and never shown or logged.</p>'
+            '<ul><li>Outlook: Settings, Calendar, Shared calendars, Publish a calendar, ICS link.</li>'
+            '<li>Google: Settings of the calendar, Integrate calendar, Secret address in iCal format.</li>'
+            '<li>Nextcloud: share link of the calendar with ?export behind it, or the calendar address '
+            '(.../remote.php/dav/calendars/USER/CALENDAR?export) with user name and app password.</li>'
+            '<li>EteSync: server, user name and password; only the session is kept, not the password.</li></ul>'
             '<form method="post"><input type="hidden" name="section" value="heatplan_calendar">'
-            '<label>ICS link (leave empty to keep the saved one)</label>'
-            '<input name="url" type="password" autocomplete="off" placeholder="https://outlook.office365.com/owa/calendar/.../calendar.ics">'
-            '<label><input type="checkbox" name="clear" value="1" style="width:auto"> Remove the saved link</label>'
-            '<button type="submit">Save calendar link</button></form>'
+            f'<label>Calendar</label><select name="kind"><option value="ics"{ics}>Link (Outlook, Google, Nextcloud, any ICS)</option>'
+            f'<option value="etesync"{"" if ics else " selected"}>EteSync{ete}</option></select>'
+            '<label>Link (ICS; leave empty to keep the saved one)</label>'
+            '<input name="url" type="password" autocomplete="off" placeholder="https://.../calendar.ics">'
+            '<label>EteSync server (empty = etebase.com)</label><input name="server" placeholder="https://etesync.example.org">'
+            '<label>EteSync calendar name (empty = all)</label><input name="name">'
+            '<label>User name (EteSync; for a link only when it needs a login)</label><input name="username" autocomplete="off">'
+            '<label>Password</label><input name="password" type="password" autocomplete="off">'
+            '<label><input type="checkbox" name="clear" value="1" style="width:auto"> Remove the saved calendar</label>'
+            '<button type="submit">Save calendar</button></form>'
             '<p class="top"><a href="#top">Back to the overview</a></p></div>\n')
 
 
@@ -7606,7 +7703,7 @@ async def heatplan_run(pick: str | None = None) -> None:
                 s.update(pick=cal, starts=start, ends=end, by="calendar")
                 log.info("[heatplan] %s picked by the calendar", cal)
             elif not cal and s.get("by") == "calendar" and float(s.get("ends") or 0) == end and HEATPLAN_CAL["error"] is None \
-                    and (load_config().get("heat_plan") or {}).get("calendar_url"):
+                    and heatplan_cal_source(load_config().get("heat_plan") or {}):
                 s["pick"] = None                              # the appointment is gone
                 s.pop("by", None)
         current = None

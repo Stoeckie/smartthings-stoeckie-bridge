@@ -93,3 +93,41 @@ def test_calendar():
     assert sb.heatplan_cal_url_ok("https://outlook.office365.com/owa/calendar/x/y/calendar.ics")
     assert sb.heatplan_cal_url_ok("webcal://example.org/a.ics") and not sb.heatplan_cal_url_ok("http://example.org/a.ics")
     assert not sb.heatplan_cal_url_ok("file:///etc/passwd")
+
+
+def test_calendar_sources(monkeypatch):
+    import asyncio
+    import types
+    assert sb.heatplan_cal_source({}) is None
+    assert sb.heatplan_cal_source({"calendar_url": "https://x/a.ics"}) == {"kind": "ics", "url": "https://x/a.ics"}
+    assert sb.heatplan_cal_source({"calendar": {"kind": "etesync", "server": "https://e"}}) is None   # no session
+
+    class Page:
+        def __init__(self, data):
+            self.data, self.stoken, self.done = data, "s", True
+
+    class Obj:
+        def __init__(self, **kw):
+            self.__dict__.update(kw)
+    cols = [Obj(meta={"name": "Home"}, deleted=False, items=[Obj(deleted=False, content=b"BEGIN:VEVENT\nSUMMARY:Haard\nDTSTART;VALUE=DATE:20261110\nEND:VEVENT"),
+                                                              Obj(deleted=True, content=b"BEGIN:VEVENT\nSUMMARY:Fire\nDTSTART;VALUE=DATE:20261111\nEND:VEVENT")]),
+            Obj(meta={"name": "Work"}, deleted=False, items=[Obj(deleted=False, content=b"BEGIN:VEVENT\nSUMMARY:Fire\nDTSTART;VALUE=DATE:20261111\nEND:VEVENT")])]
+
+    class Opts:
+        def stoken(self, s):
+            return self
+
+        def limit(self, n):
+            return self
+    fake = types.SimpleNamespace(
+        Client=lambda name, url: (name, url), FetchOptions=Opts,
+        Account=types.SimpleNamespace(restore=lambda client, session, key: Obj(get_collection_manager=lambda: Obj(
+            list=lambda kind, o: Page(cols if kind == "etebase.vevent" else []),
+            get_item_manager=lambda col: Obj(list=lambda o: Page(col.items))))))
+    monkeypatch.setitem(sys.modules, "etebase", fake)
+    h = sb.heatplan_cfg(CFG)
+    import datetime as dt
+    text = sb.etesync_ics("https://e", "SESSION", "home")
+    assert sb.heatplan_cal_picks(h, {"Fire": ["haard"]}, text, dt.date(2026, 11, 10)) == {"2026-11-10": "Fire"}
+    text = sb.etesync_ics("https://e", "SESSION")
+    assert sb.heatplan_cal_picks(h, {"Fire": ["haard"]}, text, dt.date(2026, 11, 10)) == {"2026-11-10": "Fire", "2026-11-11": "Fire"}
