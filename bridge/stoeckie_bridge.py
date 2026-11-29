@@ -84,7 +84,7 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 
-VERSION = "2026-11-29o"
+VERSION = "2026-11-29p"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -4734,8 +4734,8 @@ The bridge asks the Tuya cloud once for your devices, their local keys and data 
 local. Keys stay in config.json and are never shown here.</p>
 <p>{tuya_saved}</p>
 <form method="post"><input type="hidden" name="section" value="tuya">
-<label>Access ID</label><input name="api_key" autocomplete="off" required>
-<label>Access Secret</label><input name="api_secret" type="password" autocomplete="off" data-bwignore="true" required>
+<label>Access ID</label><input name="api_key" type="text" autocomplete="username" autocapitalize="none" required>
+<label>Access Secret</label><input name="api_secret" type="password" autocomplete="current-password" required>
 <label>Region (data center)</label><select name="region"><option value="eu"{tuya_r_eu}>Europe</option>
 <option value="us"{tuya_r_us}>Americas</option><option value="cn"{tuya_r_cn}>China</option>
 <option value="in"{tuya_r_in}>India</option></select>
@@ -4841,7 +4841,7 @@ description short). The key has the rights of the user who makes it: use a local
 application, no access from the cloud. {unifi_saved}</p>
 <form method="post"><input type="hidden" name="section" value="unifi">
 <label>Console address (IP)</label><input name="host" value="{unifi_host}" placeholder="192.168.1.1" required>
-<label>API key</label><input name="api_key" type="password" autocomplete="off" data-bwignore="true" required>
+<label>API key</label><input name="api_key" type="password" autocomplete="current-password" required>
 <label>Site (empty = default)</label><input name="site" value="{unifi_site}">
 <button type="submit">Save UniFi and connect</button></form>
 {unifi_switches}
@@ -7801,7 +7801,7 @@ def heatplan_card(status: str = "") -> str:
                 '<form method="post"><input type="hidden" name="section" value="heatplan_calendar">'
                 '<input type="hidden" name="kind" value="ics">'
                 '<label>Link' + (" (empty keeps the saved one)" if kind == "ics" else "") + '</label>'
-                '<input name="url" type="password" autocomplete="off" data-bwignore="true" placeholder="https://.../calendar.ics">'
+                '<input name="url" type="password" autocomplete="off" placeholder="https://.../calendar.ics">'
                 '<label>User name (optional)</label><input name="username" type="text" autocomplete="username" autocapitalize="none">'
                 '<label>Password (optional)</label><input name="password" type="password" autocomplete="current-password">'
                 '<button type="submit">Save link</button></form>', active=kind == "ics")
@@ -7809,7 +7809,7 @@ def heatplan_card(status: str = "") -> str:
                 '<form method="post"><input type="hidden" name="section" value="heatplan_calendar">'
                 '<input type="hidden" name="kind" value="etesync">'
                 '<label>Server (empty for etebase.com)</label>'
-                '<input name="server" type="text" inputmode="url" autocapitalize="none" autocomplete="off" data-bwignore="true" placeholder="https://etesync.example.org">'
+                '<input name="server" type="text" inputmode="url" autocapitalize="none" autocomplete="off" placeholder="https://etesync.example.org">'
                 '<label for="ete_user">User name</label>'
                 '<input id="ete_user" name="username" type="text" autocomplete="username" autocapitalize="none" required>'
                 '<label for="ete_pw">Password</label>'
@@ -8922,8 +8922,8 @@ itself. The certificate is pinned when you save.</p>
 <form method="post"><input type="hidden" name="act" value="proxmox">
 <label>Address</label><input name="host" value="{html.escape(str(pve_cfg(cfg).get('host') or '192.168.2.10'))}">
 <label>Node</label><input name="node" value="{html.escape(str(pve_cfg(cfg).get('node') or 'Stoeck'))}">
-<label>Token ID</label><input name="token_id" value="{html.escape(str(pve_cfg(cfg).get('token_id') or 'claude@pve!connector'))}">
-<label>Secret</label><input type="password" name="secret" autocomplete="off" data-bwignore="true" required
+<label>Token ID</label><input name="token_id" type="text" autocomplete="username" autocapitalize="none" value="{html.escape(str(pve_cfg(cfg).get('token_id') or 'claude@pve!connector'))}">
+<label>Secret</label><input type="password" name="secret" autocomplete="current-password" required
 placeholder="{'saved; paste again to replace' if pve_cfg(cfg).get('secret') else 'the secret Proxmox shows once'}">
 <button type="submit">Save Proxmox token</button></form>
 <form method="post"><input type="hidden" name="act" value="proxmox_off">
