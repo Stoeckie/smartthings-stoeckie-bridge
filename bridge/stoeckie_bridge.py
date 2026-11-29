@@ -84,7 +84,7 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 
-VERSION = "2026-11-29s"
+VERSION = "2026-11-29t"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -7748,7 +7748,10 @@ async def heatplan_cal_refresh(h: dict[str, Any]) -> None:
         if "BEGIN:VCALENDAR" not in text:
             raise RuntimeError("not a calendar")
         HEATPLAN_CAL.update(picks=heatplan_cal_picks(h, raw.get("calendar_words"), text, dt.date.today()), error=None)
-    except Exception as ex:  # noqa: BLE001
+        log.info("[heatplan] calendar read: %d day(s) with a pick", len(HEATPLAN_CAL["picks"]))
+    except asyncio.CancelledError:
+        raise
+    except BaseException as ex:  # noqa: BLE001
         HEATPLAN_CAL["error"] = (type(ex).__name__ if not isinstance(ex, RuntimeError) else str(ex))[:60]   # never the link
         log.warning("[heatplan] calendar: %s", HEATPLAN_CAL["error"])
 
@@ -7912,13 +7915,27 @@ def heatplan_publish(h: dict[str, Any], s: dict[str, Any]) -> None:
                                                     "applied": s.get("applied")}, True, command)
 
 
+BACKGROUND: list[asyncio.Task] = []
+
+
+def background_done(task: asyncio.Task) -> None:
+    """A loop that should run forever has stopped: say so in the log instead of dying silently."""
+    if task.cancelled():
+        log.warning("[bridge] background task %s was cancelled", task.get_name())
+    else:
+        ex = task.exception()
+        log.error("[bridge] background task %s stopped: %s", task.get_name(), (type(ex).__name__ + ": " + str(ex)[:200]) if ex else "returned")
+
+
 async def heatplan_loop() -> None:
     await asyncio.sleep(20)
     while True:
         try:
-            await heatplan_run()
-        except Exception as ex:  # noqa: BLE001
-            log.warning("[heatplan] %s", str(ex)[:200])
+            await asyncio.wait_for(heatplan_run(), 300)
+        except asyncio.CancelledError:
+            raise
+        except BaseException as ex:  # noqa: BLE001  (a panic inside the EteSync library is not an Exception)
+            log.warning("[heatplan] %s: %s", type(ex).__name__, str(ex)[:200])
             h = heatplan_cfg()
             if h:
                 heatplan_publish(h, heatplan_state())
@@ -9053,10 +9070,11 @@ async def claude_start() -> None:
                 log.warning("[claude] SmartThings keep-alive: %s", str(ex)[:160])
             await asyncio.sleep(12 * 3600)
 
-    asyncio.create_task(keep_st_login())
-    asyncio.create_task(new_devices_loop())
-    asyncio.create_task(history_loop())
-    asyncio.create_task(heatplan_loop())
+    for name, coro in (("st login", keep_st_login()), ("new devices", new_devices_loop()), ("history", history_loop()),
+                       ("heat plan", heatplan_loop())):
+        task = asyncio.create_task(coro, name=name)
+        BACKGROUND.append(task)                               # the event loop itself only keeps a weak reference
+        task.add_done_callback(background_done)
 
 
 
