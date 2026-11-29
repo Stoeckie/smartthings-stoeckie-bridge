@@ -84,7 +84,7 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 
-VERSION = "2026-11-29r"
+VERSION = "2026-11-29s"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -4691,13 +4691,16 @@ color:#fff}.step{border:1px solid var(--line);border-radius:16px;padding:14px 16
 summary{cursor:pointer}.hint{color:var(--sub);font-size:13px}
 a.btn{display:inline-block;margin-top:8px;padding:12px 22px;font-weight:600;border-radius:999px;background:var(--accent);
 color:#fff}.sect{font-size:22px;margin:44px 4px -10px}form+form{margin-top:6px;padding-top:6px;border-top:1px solid var(--line)}.top{font-size:13px;margin:14px 0 0}
+.part{display:none}.part:target,.part:has(:target){display:block}.parts>h2{display:none}
+details:not([open])>:not(summary){display:none}.back{font-size:13px;margin:0 0 12px}
+body:has(.part:target) .ov,body:has(.part :target) .ov{display:none}
 </style></head><body>
 <h1 id="top">Stoeckie Bridge <small>{version}</small></h1>
-<p class="intro">Everything you enter here is stored only locally, in config.json on this computer. Tap a part below to open its status and settings.</p>
-{status}
-<h2 class="sect">Settings per part</h2>
+<div class="ov"><p class="intro">Everything you enter here is stored only locally, in config.json on this computer. Tap a part to open its status and settings.</p>
+{status}</div>
+<div class="parts">
 <h2 class="g">Connections</h2>
-<div class="card"><h3 id="hub">SmartThings hub</h3>
+<div class="card part" id="hub"><h3>SmartThings hub</h3>
 {st_hub}
 <p>Until a hub is paired the bridge does not serve your devices on the LAN. After pairing it only accepts signed
 requests from the paired hub. Press Pair; within a minute your hub shows up here with its IP address. Check that it
@@ -4708,9 +4711,9 @@ newer).</p>
 <button type="submit">Pair (open for 5 minutes)</button></form>
 <form method="post"><input type="hidden" name="section" value="api_new_token">
 <button type="submit">New token (pair all hubs again)</button></form>
-<p class="top"><a href="#top">Back to the overview</a></p></div>
+<p class="top"><a href="#top">&#x2039; Back to the overview</a></p></div>
 <h2 class="g">Climate</h2>
-<div class="card"><h3 id="fglair">Fujitsu air conditioners (FGLair)</h3>
+<div class="card part" id="fglair"><h3>Fujitsu air conditioners (FGLair)</h3>
 {st_fglair}
 <p>Email and password of the FGLair app.</p>
 <form method="post"><input type="hidden" name="section" value="fglair">
@@ -4724,8 +4727,8 @@ newer).</p>
 <input name="poll_seconds" type="number" min="30" max="600" value="{fglair_poll}" required>
 <button type="submit">Save setting</button></form>
 <p>Also available per air conditioner in the SmartThings app (Settings).</p>
-<p class="top"><a href="#top">Back to the overview</a></p></div>
-<div class="card"><h3 id="tuya">Tuya / Smart Life thermostats and heaters (local, optional)</h3>
+<p class="top"><a href="#top">&#x2039; Back to the overview</a></p></div>
+<div class="card part" id="tuya"><h3>Tuya / Smart Life thermostats and heaters (local, optional)</h3>
 {st_tuya}
 <p>Thermostats and heaters from the Smart Life (or Tuya Smart) app, controlled on the LAN. On <b>iot.tuya.com</b>
 create a cloud project (data center of your app account, e.g. Central Europe), link your Smart Life app account
@@ -4742,9 +4745,9 @@ local. Keys stay in config.json and are never shown here.</p>
 <button type="submit">Save Tuya and fetch devices</button></form>
 <form method="post"><input type="hidden" name="section" value="tuya_fetch">
 <button type="submit">Fetch devices again (new device, new key after a reset)</button></form>
-<p class="top"><a href="#top">Back to the overview</a></p></div>
+<p class="top"><a href="#top">&#x2039; Back to the overview</a></p></div>
 {heatplan_card}<h2 class="g">Home</h2>
-<div class="card"><h3 id="velux">VELUX ACTIVE departure mode (optional)</h3>
+<div class="card part" id="velux"><h3>VELUX ACTIVE departure mode (optional)</h3>
 {st_velux}
 <p>To lock and unlock (departure mode: all windows and blinds blocked) from SmartThings.
 The windows themselves keep running locally over HomeKit. Email and password of the VELUX ACTIVE app.</p>
@@ -4761,8 +4764,8 @@ click Pair gateway, wait until the light on the gateway blinks and then press th
 <label>Update departure mode and rain sensor every (seconds, 30 to 600)</label>
 <input name="poll_seconds" type="number" min="30" max="600" value="{velux_poll}" required>
 <button type="submit">Save setting</button></form>
-<p>Also available on VELUX departure mode in the SmartThings app (Settings).</p><p class="top"><a href="#top">Back to the overview</a></p></div>
-<div class="card"><h3 id="rain">Rain radar (optional)</h3>
+<p>Also available on VELUX departure mode in the SmartThings app (Settings).</p><p class="top"><a href="#top">&#x2039; Back to the overview</a></p></div>
+<div class="card part" id="rain"><h3>Rain radar (optional)</h3>
 {st_rain}
 <p>Rain now and in the next 2 hours around your home, with a radius. Buienradar in the Netherlands and Belgium,
 Open-Meteo everywhere else. Also available on the Buienradar device in SmartThings
@@ -4778,9 +4781,9 @@ Open-Meteo everywhere else. Also available on the Buienradar device in SmartThin
 <label>Radius in meters (0 = only this address, max 25000)</label><input name="radius_m" type="number" min="0" max="25000" value="{rain_radius}">
 <label>Rain from (mm/h)</label><input name="threshold" value="{rain_thr}">
 <button type="submit">Save rain radar</button></form>
-<p class="top"><a href="#top">Back to the overview</a></p></div>
+<p class="top"><a href="#top">&#x2039; Back to the overview</a></p></div>
 {home_cards}<h2 class="g">Appliances</h2>
-<div class="card"><h3 id="aeg">AEG / Electrolux dryer</h3>
+<div class="card part" id="aeg"><h3>AEG / Electrolux dryer</h3>
 {st_aeg}
 <p>On <b>developer.electrolux.one</b> (sign in with your AEG / Electrolux account) create an API key and generate
 an access token and a refresh token.</p>
@@ -4790,16 +4793,16 @@ an access token and a refresh token.</p>
 <label for="refresh_token">Refresh token</label><textarea id="refresh_token" name="refresh_token" autocomplete="off" required></textarea>
 <p class="hint">Password manager: the API key is the password; for the two tokens make custom fields named access_token and refresh_token.</p>
 <button type="submit">Save AEG and connect</button></form>
-<p class="top"><a href="#top">Back to the overview</a></p></div>
-<div class="card"><h3 id="homeconnect">Home Connect dishwasher and oven (local, optional)</h3>
+<p class="top"><a href="#top">&#x2039; Back to the overview</a></p></div>
+<div class="card part" id="homeconnect"><h3>Home Connect dishwasher and oven (local, optional)</h3>
 {st_homeconnect}
 <p>Set up with the profile files of the Home Connect Profile Downloader in the folder homeconnect next to the bridge (see the README); nothing to enter here.</p>
-<p class="top"><a href="#top">Back to the overview</a></p></div>
-<div class="card"><h3 id="samsung">Samsung washer (local, experimental)</h3>
+<p class="top"><a href="#top">&#x2039; Back to the overview</a></p></div>
+<div class="card part" id="samsung"><h3>Samsung washer (local, experimental)</h3>
 {st_samsung}
 <p>Set up in config.json (see the README); nothing to enter here.</p>
-<p class="top"><a href="#top">Back to the overview</a></p></div>
-<div class="card"><h3 id="irobot">iRobot favorites (optional)</h3>
+<p class="top"><a href="#top">&#x2039; Back to the overview</a></p></div>
+<div class="card part" id="irobot"><h3>iRobot favorites (optional)</h3>
 {st_irobot}
 <p>Email and password of the iRobot app. The bridge only reads the names and rooms of your favorites,
 twice a day, for the Roomba driver on the hub. The robot itself is controlled locally.</p>
@@ -4808,9 +4811,9 @@ twice a day, for the Roomba driver on the hub. The robot itself is controlled lo
 <label>Password</label><input name="password" type="password" autocomplete="current-password" required>
 <label>Country (2 letters)</label><input name="country" value="NL" maxlength="2" required>
 <button type="submit">Save iRobot and connect</button></form>
-<p class="top"><a href="#top">Back to the overview</a></p></div>
+<p class="top"><a href="#top">&#x2039; Back to the overview</a></p></div>
 <h2 class="g">Voice</h2>
-<div class="card"><h3 id="echo">Amazon Echo (optional, unofficial)</h3>
+<div class="card part" id="echo"><h3>Amazon Echo (optional, unofficial)</h3>
 {st_echo}
 <p>Let SmartThings routines make an Echo speak, announce, set its volume or run anything you can say to Alexa
 ("play Radio 538"). Amazon has no official API for this: the bridge uses the Alexa website, like Alexa Media Player
@@ -4829,9 +4832,9 @@ A code by SMS may work too, but did not always arrive in tests.</p>
 <button type="submit">Continue to step 2</button></form></details></div>
 <div class="step{echo_s2}" id="echo2"><b>Step 2 of 2: log in at Amazon</b>
 {echo_link}</div>
-<p class="top"><a href="#top">Back to the overview</a></p></div>
+<p class="top"><a href="#top">&#x2039; Back to the overview</a></p></div>
 <h2 class="g">Network</h2>
-<div class="card"><h3 id="unifi">UniFi firewall switches (local, optional)</h3>
+<div class="card part" id="unifi"><h3>UniFi firewall switches (local, optional)</h3>
 {st_unifi}
 <p>A switch in SmartThings for a firewall policy of your UniFi console, for example to let devices that are normally
 kept off the internet reach it for a while (to use their own app). On = a block policy paused (an allow policy:
@@ -4854,9 +4857,9 @@ application, no access from the cloud. {unifi_saved}</p>
 <form method="post"><input type="hidden" name="section" value="unifi_trust">
 <p class="hint">The console certificate is pinned when the key is saved. Renewed it yourself? Trust it again.</p>
 <button type="submit">Trust the console certificate again</button></form>
-<p class="top"><a href="#top">Back to the overview</a></p></div>
+<p class="top"><a href="#top">&#x2039; Back to the overview</a></p></div>
 <h2 class="g">Car</h2>
-<div class="card"><h3 id="skoda">Škoda</h3>
+<div class="card part" id="skoda"><h3>Škoda</h3>
 {st_skoda}
 <p>In the MyŠkoda app (8.16 or newer) create an API key: <b>Settings, Smart Home, API keys</b>, and choose your car.
 The VIN (17 characters) is shown in the app with the car and on the registration document.</p>
@@ -4870,8 +4873,19 @@ The VIN (17 characters) is shown in the app with the car and on the registration
 <label>Temperature for climate on (°C)</label><input name="climate_temp" value="{skoda_temp}" required>
 <button type="submit">Save settings</button></form>
 <p>These settings are also available with the car in the SmartThings app (Settings).</p>
-<p class="top"><a href="#top">Back to the overview</a></p></div>
+<p class="top"><a href="#top">&#x2039; Back to the overview</a></p></div>
+</div>
 </body></html>"""
+SETUP_ANCHORS = {"api": "hub", "buienradar": "rain", "electrolux": "aeg", "": "aeg"}
+
+
+def setup_anchor(section: str) -> str:
+    """'#part' of the card a form belongs to, so the page opens that part again after saving."""
+    first = section.split("_")[0]
+    part = SETUP_ANCHORS.get(first, first)
+    return "#" + part if any(part in ids for _, ids in SETUP_GROUPS) else ""
+
+
 SETUP_GROUPS = [("Connections", ["hub", "winnet", "claude"]), ("Climate", ["fglair", "tuya", "heatplan"]),
                 ("Home", ["velux", "rain", "history", "newdevices"]),
                 ("Appliances", ["aeg", "homeconnect", "samsung", "irobot"]), ("Voice", ["echo"]),
@@ -5335,6 +5349,7 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
                 .replace("{rain_thr}", html.escape(str(rb.get("threshold", RAIN_THRESHOLD))))
                 .replace("{heatplan_card}", heatplan_card(blocks.get("heatplan", "")))
                 .replace("{home_cards}", history_card(blocks.get("history", "")) + newdevices_card(blocks.get("newdevices", "")))
+                .replace("<h3>", '<p class="back"><a href="#top">&#x2039; Overview</a></p><h3>')
                 .replace("{velux_ip}", html.escape(str((load_config().get("velux") or {}).get("gateway_ip", ""))))
                 .replace("{tuya_saved}", html.escape(tuya_saved))
                 .replace("{echo_domains}", "".join(
@@ -5552,13 +5567,13 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
             api_token(cfg)
             PAIRING.update(until=time.time() + PAIR_WINDOW, asked={}, allowed=None)
             log.info("[setup] pairing with SmartThings open for %d s", PAIR_WINDOW)
-            raise web.HTTPFound("/setup")
+            raise web.HTTPFound("/setup#hub")
         elif section == "api_allow":
             ip = str(form.get("ip", ""))
             if PAIRING["until"] > time.time() and ip in PAIRING["asked"]:
                 PAIRING["allowed"] = ip
                 log.info("[setup] pairing allowed for hub %s", ip)
-            raise web.HTTPFound("/setup")
+            raise web.HTTPFound("/setup#hub")
         elif section == "api_new_token":
             if cfg.get("api_token"):
                 cfg["api_token_prev"] = cfg["api_token"]
@@ -5567,7 +5582,7 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
             save_config(cfg)
             PAIRING.update(until=time.time() + PAIR_WINDOW, asked={}, allowed=None)
             log.info("[setup] new API token, pairing open for %d s", PAIR_WINDOW)
-            raise web.HTTPFound("/setup")
+            raise web.HTTPFound("/setup#hub")
         elif section == "velux_pair":
             ip = str(form.get("gateway_ip", "")).strip()
             try:
@@ -5580,7 +5595,7 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
             if VELUX_PAIR.get("state") not in ("waiting", "press"):
                 asyncio.get_running_loop().create_task(src.pair(ip))
             await asyncio.sleep(3)
-            raise web.HTTPFound("/setup")
+            raise web.HTTPFound("/setup#velux")
         elif section in ("tuya", "tuya_fetch"):
             t = cfg.setdefault("tuya", {})
             if section == "tuya":
@@ -5657,7 +5672,7 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
         if on_setup:
             on_setup(section)
         await asyncio.sleep(4)
-        raise web.HTTPFound("/setup")
+        raise web.HTTPFound("/setup" + setup_anchor(str(form.get("section", ""))))
 
     async def info(_req):
         return web.json_response({"service": "stoeckie-bridge", "id": bridge_id, "version": VERSION,
@@ -5830,7 +5845,7 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
             return web.Response(status=403, text="setup only")
         proxy = ECHO_LOGIN.get("proxy")
         if proxy is None or ECHO_LOGIN.get("done"):
-            raise web.HTTPFound("/setup")
+            raise web.HTTPFound("/setup#echo")
         return await proxy.all_handler(req)
 
     async def echo_done(req):
@@ -7740,7 +7755,7 @@ async def heatplan_cal_refresh(h: dict[str, Any]) -> None:
 
 def history_card(status: str = "") -> str:
     c = claude_cfg()
-    return ('<div class="card"><h3 id="history">Local history (optional)</h3>' + status +
+    return ('<div class="card part" id="history"><h3>Local history (optional)</h3>' + status +
             '<p>Every event SmartThings has of your devices (temperature, locks, lights, buttons, motion, ...), kept in '
             'history.db next to config.json. SmartThings itself keeps 7 days. Needs the SmartThings login of the Claude '
             'part. Over the size limit the oldest events go first. What was said to an Echo is never stored.</p>'
@@ -7749,19 +7764,19 @@ def history_card(status: str = "") -> str:
             'Keep the history</label>'
             f'<label>Size limit in GB</label><input name="max_gb" type="number" min="1" max="500" value="{history_max_bytes() // 1024 ** 3 or 1}">'
             '<button type="submit">Save history</button></form>'
-            '<p class="top"><a href="#top">Back to the overview</a></p></div>\n')
+            '<p class="top"><a href="#top">&#x2039; Back to the overview</a></p></div>\n')
 
 
 def newdevices_card(status: str = "") -> str:
     on = claude_cfg().get("notify_new_devices")
-    return ('<div class="card"><h3 id="newdevices">New device notification (optional)</h3>' + status +
+    return ('<div class="card part" id="newdevices"><h3>New device notification (optional)</h3>' + status +
             '<p>Checks SmartThings every 10 minutes. A device that was added gives a notification in the Alexa app '
             '(needs the Amazon Echo part) and a line in the bridge log. Needs the SmartThings login of the Claude part.</p>'
             '<form method="post"><input type="hidden" name="section" value="newdevices">'
             f'<label><input type="checkbox" name="enabled" value="1" style="width:auto"{" checked" if on else ""}> '
             'Tell me about new devices</label>'
             '<button type="submit">Save notification</button></form>'
-            '<p class="top"><a href="#top">Back to the overview</a></p></div>\n')
+            '<p class="top"><a href="#top">&#x2039; Back to the overview</a></p></div>\n')
 
 
 def heatplan_card(status: str = "") -> str:
@@ -7832,12 +7847,12 @@ def heatplan_card(status: str = "") -> str:
                 + '<button type="submit">Save plan</button></form>')
     remove = ('<form method="post"><input type="hidden" name="section" value="heatplan_calendar">'
               '<input type="hidden" name="clear" value="1"><button type="submit">Remove the calendar</button></form>') if src else ""
-    return ('<div class="card" style="overflow-wrap:anywhere"><h3 id="heatplan">' + html.escape(hp["name"]) + ' (heat plan)</h3>'
+    return ('<div class="card part" id="heatplan" style="overflow-wrap:anywhere"><h3>' + html.escape(hp["name"]) + ' (heat plan)</h3>'
             + status + '<p>A pick list in the SmartThings app. An option with a temperature sets the thermostat to it '
             'between the two times.</p>' + plan +
             f'<p>A calendar can pick for you: an appointment with one of the words below in its title picks that option '
             f'for that day. A pick made by hand that day wins. {state}</p>' + words + link + etes + remove +
-            '<p class="top"><a href="#top">Back to the overview</a></p></div>\n')
+            '<p class="top"><a href="#top">&#x2039; Back to the overview</a></p></div>\n')
 
 
 async def heatplan_run(pick: str | None = None) -> None:

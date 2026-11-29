@@ -237,7 +237,7 @@ def test_every_part_is_in_the_overview():
         sb.save_config({"heat_plan": {"device": "Floor", "options": {"Fire": 19}}})
         c = await _client()
         page = await (await c.get("/setup")).text()
-        cards = set(re.findall(r'<h3 id="([^"]+)"', page))
+        cards = set(re.findall(r'<div class="card part" id="([^"]+)"', page))
         tiles = set(re.findall(r'<a class="item[^"]*" href="#([^"]+)"', page))
         assert cards and cards == tiles, (cards - tiles, tiles - cards)
         assert {"heatplan", "history", "newdevices"} <= cards and "{" not in re.sub(r"<style>.*?</style>", "", page, flags=re.S)
@@ -254,7 +254,10 @@ def test_every_part_is_in_the_overview():
         page = await (await c.get("/setup")).text()
         assert page.index('id="tuya"') < page.index('id="heatplan"') < page.index('id="velux"')    # card order = overview order
         order = re.findall(r'<a class="item[^"]*" href="#([^"]+)"', page)
-        assert list(dict.fromkeys(order)) == re.findall(r'<h3 id="([^"]+)"', page)   # the Windows network tile also opens #hub
+        assert ".part{display:none}.part:target" in page and page.count('class="card part"') == page.count('<div class="card')
+        assert [sb.setup_anchor(x) for x in ("fglair_settings", "api_pair", "heatplan_words", "buienradar", "setup_key", "unifi_remove")] == \
+            ["#fglair", "#hub", "#heatplan", "#rain", "", "#unifi"]
+        assert list(dict.fromkeys(order)) == re.findall(r'<div class="card part" id="([^"]+)"', page)   # the Windows network tile also opens #hub
         r = await c.post("/setup", data={"section": "newdevices", "enabled": "1"}, headers=o, allow_redirects=False)
         assert r.status == 302 and sb.load_config()["claude"]["notify_new_devices"] is True
         r = await c.post("/setup", data={"section": "newdevices"}, headers=o, allow_redirects=False)
