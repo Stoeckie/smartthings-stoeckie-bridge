@@ -84,7 +84,7 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 
-VERSION = "2026-11-29f"
+VERSION = "2026-11-29g"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -4871,7 +4871,8 @@ The VIN (17 characters) is shown in the app with the car and on the registration
 <p>These settings are also available with the car in the SmartThings app (Settings).</p>
 <p class="top"><a href="#top">Back to the overview</a></p></div>
 </body></html>"""
-SETUP_GROUPS = [("Connections", ["hub", "winnet", "claude"]), ("Climate", ["fglair", "tuya"]), ("Home", ["velux", "rain"]),
+SETUP_GROUPS = [("Connections", ["hub", "winnet", "claude"]), ("Climate", ["fglair", "tuya", "heatplan"]),
+                ("Home", ["velux", "rain", "history"]),
                 ("Appliances", ["aeg", "homeconnect", "samsung", "irobot"]), ("Voice", ["echo"]),
                 ("Network", ["unifi"]), ("Car", ["skoda"])]
 SETUP_CSS = SETUP_HTML.split("<style>", 1)[1].split("</style>", 1)[0] + (
@@ -5170,6 +5171,34 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
         else:
             summary = "set up, fetching"
         out.append(("irobot", "iRobot favorites", summary, lines))
+        # Heat plan (only when config.json has one)
+        hp = heatplan_cfg(cfg)
+        if hp:
+            st = heatplan_state()
+            src = heatplan_cal_source(cfg.get("heat_plan") or {})
+            lines = [f"{hp['device']}: " + ", ".join(f"{k} {v:g}" if v is not None else k for k, v in hp["options"].items())
+                     + f", from {hp['from'] // 60:02d}:{hp['from'] % 60:02d} until {hp['until'] // 60:02d}:{hp['until'] % 60:02d}"]
+            if st.get("applied") is not None:
+                lines.append(f"Setpoint now set by the plan: {st['applied']:g}")
+            if src:
+                lines.append("Calendar: " + ("EteSync" if src["kind"] == "etesync" else "link")
+                             + (", last read failed: " + str(HEATPLAN_CAL["error"]) if HEATPLAN_CAL.get("error") else ""))
+            else:
+                lines.append("Calendar: none")
+            summary = ("error" if src and HEATPLAN_CAL.get("error") else str(st.get("pick") or hp["none"]))
+            out.append(("heatplan", hp["name"], summary, lines))
+
+        # Local history
+        if claude_cfg(cfg).get("history"):
+            try:
+                hb = history_open().brief()
+                summary = f"on, {hb['size_mb']} MB of {history_max_bytes(cfg) / 1024 ** 3:g} GB"
+                lines = [f"From {hb['oldest'] or '-'} to {hb['newest'] or '-'}"]
+            except Exception as ex:  # noqa: BLE001
+                summary, lines = "error", [str(ex)[:120]]
+        else:
+            summary, lines = "off", []
+        out.append(("history", "Local history", summary, lines))
         out.append(("claude", "Claude on web and phone", claude_setup_summary(cfg)[0], []))
         if os.name == "nt" or NETPROFILE["public"] is not None:
             summary, lines = netprofile_summary()
@@ -5290,7 +5319,7 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
                 .replace("{rain_p_openmeteo}", " selected" if rb.get("provider") == "openmeteo" else "")
                 .replace("{rain_radius}", html.escape(str(rb.get("radius_m", int(float(rb.get("radius_km") or 0) * 1000)))))
                 .replace("{rain_thr}", html.escape(str(rb.get("threshold", RAIN_THRESHOLD))))
-                .replace("{heatplan_card}", heatplan_card())
+                .replace("{heatplan_card}", heatplan_card(blocks.get("heatplan", "")) + history_card(blocks.get("history", "")))
                 .replace("{velux_ip}", html.escape(str((load_config().get("velux") or {}).get("gateway_ip", ""))))
                 .replace("{tuya_saved}", html.escape(tuya_saved))
                 .replace("{echo_domains}", "".join(
@@ -5395,6 +5424,15 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
             log.info("[setup] %s: every %s s", name, sec)
             # the running source picks it up at its next update; restart it so it applies now
             section = name
+        elif section == "history":
+            c = cfg.setdefault("claude", {})
+            c["history"] = bool(form.get("enabled"))
+            try:
+                c["history_max_gb"] = max(1, min(500, int(float(str(form.get("max_gb") or 10)))))
+            except ValueError:
+                c["history_max_gb"] = 10
+            save_config(cfg)
+            log.info("[setup] local history %s, limit %s GB", "on" if c["history"] else "off", c["history_max_gb"])
         elif section == "heatplan_calendar":
             h = cfg.get("heat_plan")
             if not isinstance(h, dict):
@@ -7638,7 +7676,21 @@ async def heatplan_cal_refresh(h: dict[str, Any]) -> None:
         log.warning("[heatplan] calendar: %s", HEATPLAN_CAL["error"])
 
 
-def heatplan_card() -> str:
+def history_card(status: str = "") -> str:
+    c = claude_cfg()
+    return ('<div class="card"><h3 id="history">Local history (optional)</h3>' + status +
+            '<p>Every event SmartThings has of your devices (temperature, locks, lights, buttons, motion, ...), kept in '
+            'history.db next to config.json. SmartThings itself keeps 7 days. Needs the SmartThings login of the Claude '
+            'part. Over the size limit the oldest events go first. What was said to an Echo is never stored.</p>'
+            '<form method="post"><input type="hidden" name="section" value="history">'
+            f'<label><input type="checkbox" name="enabled" value="1" style="width:auto"{" checked" if c.get("history") else ""}> '
+            'Keep the history</label>'
+            f'<label>Size limit in GB</label><input name="max_gb" type="number" min="1" max="500" value="{history_max_bytes() // 1024 ** 3 or 1}">'
+            '<button type="submit">Save history</button></form>'
+            '<p class="top"><a href="#top">Back to the overview</a></p></div>\n')
+
+
+def heatplan_card(status: str = "") -> str:
     raw = load_config().get("heat_plan")
     if not isinstance(raw, dict) or not heatplan_cfg():
         return ""
@@ -7656,7 +7708,7 @@ def heatplan_card() -> str:
         ete = " (not installed in this bridge)"
     ics = ' selected' if not src or src["kind"] == "ics" else ""
     return ('<div class="card"><h3 id="heatplan">Heat plan calendar (optional)</h3>'
-            f'<p>{html.escape(str(raw.get("name") or "Heat plan"))}: {state}.</p>'
+            + status + f'<p>{html.escape(str(raw.get("name") or "Heat plan"))}: {state}.</p>'
             '<p>An appointment with the name of an option in its title picks that option for that day; a pick made by hand '
             'that day wins. Links and logins are stored in config.json and never shown or logged.</p>'
             '<ul><li>Outlook: Settings, Calendar, Shared calendars, Publish a calendar, ICS link.</li>'
@@ -7894,6 +7946,15 @@ class History:
                 (device_id, since_ms, until_ms if until_ms is not None else 2 ** 62, limit)).fetchall()
         return [{"epoch": t, "component": comp, "capability": cap, "attribute": attr, "value": num if num is not None else txt}
                 for t, comp, cap, attr, num, txt in rows]
+
+    def brief(self) -> dict[str, Any]:
+        """Cheap status for the setup page (no count of all events)."""
+        with self.lock:
+            lo, hi = self.db.execute("SELECT MIN(t), MAX(t) FROM events").fetchone()
+
+        def iso(ms: int | None) -> str | None:
+            return time.strftime("%Y-%m-%d %H:%M", time.localtime(ms / 1000)) if ms is not None else None
+        return {"oldest": iso(lo), "newest": iso(hi), "size_mb": round(self.size() / 1024 ** 2, 1)}
 
     def stats(self) -> dict[str, Any]:
         with self.lock:

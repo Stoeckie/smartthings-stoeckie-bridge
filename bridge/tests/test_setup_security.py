@@ -220,3 +220,25 @@ def test_heatplan_calendar_link():
         sb.save_config({})
         await c.close()
     run(main())
+
+
+def test_every_part_is_in_the_overview():
+    """A card on the setup page without a tile in the overview at the top (or the other way round) is a bug."""
+    import re
+
+    async def main():
+        sb.save_config({"heat_plan": {"device": "Floor", "options": {"Fire": 19}}})
+        c = await _client()
+        page = await (await c.get("/setup")).text()
+        cards = set(re.findall(r'<h3 id="([^"]+)"', page))
+        tiles = set(re.findall(r'<a class="item[^"]*" href="#([^"]+)"', page))
+        assert cards and cards == tiles, (cards - tiles, tiles - cards)
+        assert {"heatplan", "history"} <= cards and "{" not in re.sub(r"<style>.*?</style>", "", page, flags=re.S)
+        o = {"Origin": f"http://127.0.0.1:{c.server.port}"}
+        r = await c.post("/setup", data={"section": "history", "enabled": "1", "max_gb": "10"}, headers=o, allow_redirects=False)
+        assert r.status == 302 and sb.load_config()["claude"] == {"history": True, "history_max_gb": 10}
+        r = await c.post("/setup", data={"section": "history", "max_gb": "x"}, headers=o, allow_redirects=False)
+        assert sb.load_config()["claude"] == {"history": False, "history_max_gb": 10}
+        sb.save_config({})
+        await c.close()
+    run(main())
