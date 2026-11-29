@@ -83,7 +83,7 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 
-VERSION = "2026-11-29a"
+VERSION = "2026-11-29b"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -6354,24 +6354,34 @@ async def st_tool(name: str, a: dict) -> Any:
                                                  "value": e.get("value"), "unit": e.get("unit")}
                                                 for e in ((j or {}).get("items") or [])[:n]]}
     if name == "device_series":
-        # up to 7 days of one device (what SmartThings keeps), compact: numbers as one value per bucket, other
-        # attributes as the list of changes
+        # compact history of one device: from the local store when claude.history is on (as far back as it goes),
+        # otherwise the 7 days SmartThings keeps. Numbers as one value per bucket, other attributes as changes.
         c = await st.load()
         d = st_find_device(c, a.get("device", ""))
-        hours = max(1, min(168, int(a.get("hours") or 48)))
-        bucket = max(5, min(1440, int(a.get("bucket") or 60))) * 60
+        local = bool(claude_cfg().get("history")) and HISTORY_FILE.exists()
+        hours = max(1, min(87600 if local else 168, int(a.get("hours") or 48)))
+        bucket = max(5, min(10080, int(a.get("bucket") or 60))) * 60
         want = str(a.get("attribute") or "").lower()
         since = (time.time() - hours * 3600) * 1000
-        url = f"/history/devices?locationId={c['loc']['locationId']}&deviceId={d['deviceId']}&limit=200"
         events: list[dict] = []
-        for _ in range(60):
-            j = await st.call("GET", url) or {}
-            items = j.get("items") or []
-            events += [e for e in items if (e.get("epoch") or 0) >= since]
-            url = ((j.get("_links") or {}).get("next") or {}).get("href")
-            if not url or not items or (items[-1].get("epoch") or 0) < since:
-                break
-        return {"device": _label(d), "hours": hours, "events": len(events), "series": series_compact(events, bucket, want)}
+        if local:
+            events = await asyncio.to_thread(history_open().events, d["deviceId"], int(since))
+        else:
+            url = f"/history/devices?locationId={c['loc']['locationId']}&deviceId={d['deviceId']}&limit=200"
+            for _ in range(60):
+                j = await st.call("GET", url) or {}
+                items = j.get("items") or []
+                events += [e for e in items if (e.get("epoch") or 0) >= since]
+                url = ((j.get("_links") or {}).get("next") or {}).get("href")
+                if not url or not items or (items[-1].get("epoch") or 0) < since:
+                    break
+        return {"device": _label(d), "hours": hours, "source": "local history" if local else "SmartThings (7 days)",
+                "events": len(events), "series": series_compact(events, bucket, want)}
+    if name == "history_status":
+        if not claude_cfg().get("history"):
+            return {"history": "off (claude.history in config.json)"}
+        return {"history": "on", "max_gb": round(history_max_bytes() / 1024 ** 3, 2),
+                **await asyncio.to_thread(history_open().stats)}
     if name in ("list_app_routines", "get_routine", "update_routine", "create_routine"):
         # the routines made in the SmartThings app live on client.smartthings.com (the public /rules only shows
         # rules made through the API by the same client)
@@ -6452,13 +6462,16 @@ CLAUDE_TOOLS = [
      "inputSchema": _OBJ, "annotations": {"readOnlyHint": True}},
     {"name": "set_mode", "description": "Set the location mode by name.",
      "inputSchema": {"type": "object", "properties": {"mode": {"type": "string"}}, "required": ["mode"]}},
-    {"name": "device_series", "description": "Up to 7 days of history of one device, compact: every numeric attribute as "
-     "the average per bucket (bucket in minutes, default 60; times UTC) with min and max, other attributes as the list "
-     "of changes. hours = how far back (default 48, at most 168); attribute = only attributes or capabilities with "
-     "this text in the name (e.g. temperature, setpoint, switch).",
+    {"name": "device_series", "description": "History of one device, compact: every numeric attribute as the average "
+     "per bucket (bucket in minutes, default 60; times UTC) with min and max, other attributes as the list of changes. "
+     "hours = how far back (default 48; at most 168 from SmartThings, 10 years when the local history is on); "
+     "attribute = only attributes or capabilities with this text in the name (e.g. temperature, setpoint, switch).",
      "inputSchema": {"type": "object", "properties": {"device": {"type": "string"}, "hours": {"type": "number"},
                      "bucket": {"type": "number"}, "attribute": {"type": "string"}}, "required": ["device"]},
      "annotations": {"readOnlyHint": True}},
+    {"name": "history_status", "description": "The local history store: on or off, number of events and devices, "
+     "oldest and newest event, size, and the busiest attributes of the last 24 hours.",
+     "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": True}},
     {"name": "device_history", "description": "Recent events of one device, newest first (default 20, at most 100).",
      "inputSchema": {"type": "object", "properties": {"device": {"type": "string"}, "limit": {"type": "number"}},
                      "required": ["device"]}, "annotations": {"readOnlyHint": True}},
@@ -7267,6 +7280,224 @@ async def admin_st_get(a: dict[str, Any]) -> Any:
     txt = admin_mask(json.dumps(j, ensure_ascii=False))
     return json.loads(txt) if len(txt) < 60000 else {"truncated": txt[:60000]}
 
+
+
+# ---------------------------------------------------------------- local history (claude.history)
+# Every event SmartThings has of the home, kept in a SQLite file next to config.json: SmartThings itself keeps 7 days.
+# Raw events, nothing is averaged away; when the file passes its size limit the oldest events go first.
+HISTORY_FILE = DATA / "history.db"
+HISTORY_EVERY = 300
+HISTORY_OVERLAP_MS = 15 * 60 * 1000      # events can show up late in the SmartThings history
+HISTORY_SKIP_CAPS = ("alexaVoice",)      # what was said to an Echo is never stored
+HISTORY_HIDE = ("code", "password", "pin", "token", "secret")
+
+
+def history_max_bytes(cfg: dict[str, Any] | None = None) -> int:
+    try:
+        gb = float(claude_cfg(cfg).get("history_max_gb") or 10)
+    except (TypeError, ValueError):
+        gb = 10.0
+    return int(max(0.05, min(500.0, gb)) * 1024 ** 3)
+
+
+class History:
+    """One connection, used from a worker thread, one call at a time."""
+
+    def __init__(self, path: Path) -> None:
+        import sqlite3
+        import threading
+        self.path = path
+        self.lock = threading.Lock()
+        new = not path.exists()
+        self.db = sqlite3.connect(str(path), check_same_thread=False, timeout=30)
+        if new:
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+            self.db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS devices(n INTEGER PRIMARY KEY, device_id TEXT UNIQUE NOT NULL, label TEXT,
+                                               room TEXT, type TEXT, first_ms INTEGER, last_ms INTEGER);
+            CREATE TABLE IF NOT EXISTS attrs(n INTEGER PRIMARY KEY, component TEXT NOT NULL, capability TEXT NOT NULL,
+                                             attribute TEXT NOT NULL, unit TEXT, UNIQUE(component, capability, attribute));
+            CREATE TABLE IF NOT EXISTS events(d INTEGER NOT NULL, a INTEGER NOT NULL, t INTEGER NOT NULL, num REAL,
+                                              txt TEXT NOT NULL DEFAULT '', PRIMARY KEY(d, a, t, txt)) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS events_t ON events(t);
+            CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+        """)
+        self.db.commit()
+
+    def meta(self, k: str, v: str | None = None) -> str | None:
+        with self.lock:
+            if v is not None:
+                self.db.execute("INSERT INTO meta(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, v))
+                self.db.commit()
+                return v
+            r = self.db.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
+            return r[0] if r else None
+
+    @staticmethod
+    def row(e: dict) -> tuple[str, str, str, str, int, float | None, str, str | None] | None:
+        """(device, component, capability, attribute, ms, number, text, unit) of a history event, None = do not keep."""
+        cap, attr = str(e.get("capability") or ""), str(e.get("attribute") or "")
+        ms = e.get("epoch")
+        if not e.get("deviceId") or not attr or not isinstance(ms, (int, float)) or any(c in cap for c in HISTORY_SKIP_CAPS):
+            return None
+        v = e.get("value")
+        num, txt = None, ""
+        if any(h in attr.lower() for h in HISTORY_HIDE):
+            txt = "(hidden)"
+        elif isinstance(v, bool):
+            txt = "true" if v else "false"
+        elif isinstance(v, (int, float)):
+            num = float(v)
+        elif isinstance(v, str):
+            txt = v[:500]
+        elif v is not None:
+            txt = json.dumps(v, ensure_ascii=False, separators=(",", ":"))[:500]
+        return (e["deviceId"], str(e.get("component") or "main"), cap, attr, int(ms), num, txt, e.get("unit") or None)
+
+    def add(self, events: list[dict], devices: dict[str, dict] | None = None) -> int:
+        """Store events (duplicates are ignored); devices = deviceId -> {label, room, type} for the names."""
+        rows = [r for r in (self.row(e) for e in events) if r]
+        if not rows:
+            return 0
+        with self.lock:
+            c = self.db.cursor()
+            dn: dict[str, int] = {}
+            an: dict[tuple[str, str, str], int] = {}
+            for dev, comp, cap, attr, ms, _num, _txt, unit in rows:
+                if dev not in dn:
+                    info = (devices or {}).get(dev) or {}
+                    c.execute("INSERT INTO devices(device_id, label, room, type, first_ms, last_ms) VALUES(?,?,?,?,?,?) "
+                              "ON CONFLICT(device_id) DO UPDATE SET label=COALESCE(excluded.label, label), "
+                              "room=COALESCE(excluded.room, room), type=COALESCE(excluded.type, type)",
+                              (dev, info.get("label"), info.get("room"), info.get("type"), ms, ms))
+                    dn[dev] = c.execute("SELECT n FROM devices WHERE device_id=?", (dev,)).fetchone()[0]
+                k = (comp, cap, attr)
+                if k not in an:
+                    c.execute("INSERT OR IGNORE INTO attrs(component, capability, attribute, unit) VALUES(?,?,?,?)", (*k, unit))
+                    an[k] = c.execute("SELECT n FROM attrs WHERE component=? AND capability=? AND attribute=?", k).fetchone()[0]
+            before = self.db.total_changes
+            c.executemany("INSERT OR IGNORE INTO events(d, a, t, num, txt) VALUES(?,?,?,?,?)",
+                          [(dn[r[0]], an[(r[1], r[2], r[3])], r[4], r[5], r[6]) for r in rows])
+            added = self.db.total_changes - before
+            for dev, n in dn.items():
+                ts = [r[4] for r in rows if r[0] == dev]
+                c.execute("UPDATE devices SET first_ms=MIN(first_ms, ?), last_ms=MAX(last_ms, ?) WHERE n=?", (min(ts), max(ts), n))
+            self.db.commit()
+            return added
+
+    def newest(self) -> int:
+        with self.lock:
+            r = self.db.execute("SELECT MAX(t) FROM events").fetchone()
+            return int(r[0] or 0)
+
+    def size(self) -> int:
+        return sum(q.stat().st_size for q in (self.path, Path(str(self.path) + "-wal")) if q.exists())
+
+    def prune(self, max_bytes: int) -> int:
+        """Over the limit: the oldest tenth of the events goes, until the file fits again (at most 5 rounds a call)."""
+        gone = 0
+        for _ in range(5):
+            with self.lock:
+                self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                if self.size() <= max_bytes:
+                    break
+                n = self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+                if not n:
+                    break
+                cut = self.db.execute("SELECT t FROM events ORDER BY t LIMIT 1 OFFSET ?", (max(1, n // 10),)).fetchone()
+                if not cut:
+                    break
+                gone += self.db.execute("DELETE FROM events WHERE t < ?", (cut[0],)).rowcount
+                self.db.commit()
+                self.db.execute("PRAGMA incremental_vacuum")
+                self.db.commit()
+        return gone
+
+    def events(self, device_id: str, since_ms: int, until_ms: int | None = None, limit: int = 200000) -> list[dict]:
+        """Events of one device in the shape of the SmartThings history (for series_compact), oldest first."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT e.t, a.component, a.capability, a.attribute, e.num, e.txt FROM events e JOIN devices d ON d.n=e.d "
+                "JOIN attrs a ON a.n=e.a WHERE d.device_id=? AND e.t>=? AND e.t<=? ORDER BY e.t LIMIT ?",
+                (device_id, since_ms, until_ms if until_ms is not None else 2 ** 62, limit)).fetchall()
+        return [{"epoch": t, "component": comp, "capability": cap, "attribute": attr, "value": num if num is not None else txt}
+                for t, comp, cap, attr, num, txt in rows]
+
+    def stats(self) -> dict[str, Any]:
+        with self.lock:
+            n, lo, hi = self.db.execute("SELECT COUNT(*), MIN(t), MAX(t) FROM events").fetchone()
+            devs = self.db.execute("SELECT COUNT(*) FROM devices").fetchone()[0]
+            day = self.db.execute("SELECT COUNT(*) FROM events WHERE t >= ?", ((time.time() - 86400) * 1000,)).fetchone()[0]
+            top = self.db.execute(
+                "SELECT d.label, a.attribute, COUNT(*) c FROM events e JOIN devices d ON d.n=e.d JOIN attrs a ON a.n=e.a "
+                "WHERE e.t >= ? GROUP BY e.d, e.a ORDER BY c DESC LIMIT 10", ((time.time() - 86400) * 1000,)).fetchall()
+
+        def iso(ms: int | None) -> str | None:
+            return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(ms / 1000)) if ms is not None else None
+        return {"events": n, "devices": devs, "oldest": iso(lo), "newest": iso(hi), "events_last_24h": day,
+                "size_mb": round(self.size() / 1024 ** 2, 1), "busiest_last_24h": [f"{a} {b}: {c}" for a, b, c in top]}
+
+
+HISTORY: History | None = None
+
+
+def history_open() -> History:
+    global HISTORY
+    if HISTORY is None:
+        HISTORY = History(HISTORY_FILE)
+    return HISTORY
+
+
+async def history_collect(max_pages: int = 3000) -> dict[str, int]:
+    """Read the history of the whole home from SmartThings, newest first, back to what is already stored (first time:
+    the 7 days SmartThings keeps)."""
+    h = await asyncio.to_thread(history_open)
+    c = await ST_CLOUD.load()
+    names = {d["deviceId"]: {"label": _label(d), "room": _room(c, d.get("roomId")), "type": d.get("type")}
+             for d in c.get("devices") or [] if d.get("deviceId")}
+    newest = await asyncio.to_thread(h.newest)
+    floor = (newest - HISTORY_OVERLAP_MS) if newest else int((time.time() - 7 * 86400) * 1000)
+    url: str | None = f"/history/devices?locationId={c['loc']['locationId']}&limit=200"
+    pages = added = seen = 0
+    while url and pages < max_pages:
+        j = await ST_CLOUD.call("GET", url) or {}
+        items = j.get("items") or []
+        pages += 1
+        seen += len(items)
+        added += await asyncio.to_thread(h.add, [e for e in items if (e.get("epoch") or 0) >= floor], names)
+        url = ((j.get("_links") or {}).get("next") or {}).get("href")
+        if not items or min((e.get("epoch") or 0) for e in items) < floor:
+            break
+        if pages % 10 == 0:
+            await asyncio.sleep(1)       # a first run reads hundreds of pages: stay far below the rate limit
+    return {"pages": pages, "seen": seen, "added": added}
+
+
+async def history_loop() -> None:
+    await asyncio.sleep(120)
+    first = True
+    last_prune = 0.0
+    while True:
+        try:
+            if claude_cfg().get("history") and STCloud.configured():
+                r = await history_collect()
+                if first or r["pages"] > 20:
+                    log.info("[history] %d new event(s) from %d page(s)", r["added"], r["pages"])
+                first = False
+                if time.time() - last_prune > 6 * 3600:
+                    last_prune = time.time()
+                    gone = await asyncio.to_thread(history_open().prune, history_max_bytes())
+                    if gone:
+                        log.info("[history] over the size limit: %d oldest event(s) removed", gone)
+        except Exception as ex:  # noqa: BLE001
+            log.warning("[history] %s", str(ex)[:200])
+        await asyncio.sleep(HISTORY_EVERY)
 
 
 async def admin_device_rename(a: dict[str, Any]) -> dict[str, Any]:
@@ -8157,6 +8388,7 @@ async def claude_start() -> None:
 
     asyncio.create_task(keep_st_login())
     asyncio.create_task(new_devices_loop())
+    asyncio.create_task(history_loop())
 
 
 
