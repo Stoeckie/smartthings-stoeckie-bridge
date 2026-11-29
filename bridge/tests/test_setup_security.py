@@ -233,12 +233,16 @@ def test_every_part_is_in_the_overview():
         cards = set(re.findall(r'<h3 id="([^"]+)"', page))
         tiles = set(re.findall(r'<a class="item[^"]*" href="#([^"]+)"', page))
         assert cards and cards == tiles, (cards - tiles, tiles - cards)
-        assert {"heatplan", "history"} <= cards and "{" not in re.sub(r"<style>.*?</style>", "", page, flags=re.S)
+        assert {"heatplan", "history", "newdevices"} <= cards and "{" not in re.sub(r"<style>.*?</style>", "", page, flags=re.S)
         o = {"Origin": f"http://127.0.0.1:{c.server.port}"}
         r = await c.post("/setup", data={"section": "history", "enabled": "1", "max_gb": "10"}, headers=o, allow_redirects=False)
         assert r.status == 302 and sb.load_config()["claude"] == {"history": True, "history_max_gb": 10}
         r = await c.post("/setup", data={"section": "history", "max_gb": "x"}, headers=o, allow_redirects=False)
         assert sb.load_config()["claude"] == {"history": False, "history_max_gb": 10}
+        r = await c.post("/setup", data={"section": "newdevices", "enabled": "1"}, headers=o, allow_redirects=False)
+        assert r.status == 302 and sb.load_config()["claude"]["notify_new_devices"] is True
+        r = await c.post("/setup", data={"section": "newdevices"}, headers=o, allow_redirects=False)
+        assert sb.load_config()["claude"]["notify_new_devices"] is False
         sb.save_config({})
         await c.close()
     run(main())

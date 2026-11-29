@@ -84,7 +84,7 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 
-VERSION = "2026-11-29g"
+VERSION = "2026-11-29h"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -4872,7 +4872,7 @@ The VIN (17 characters) is shown in the app with the car and on the registration
 <p class="top"><a href="#top">Back to the overview</a></p></div>
 </body></html>"""
 SETUP_GROUPS = [("Connections", ["hub", "winnet", "claude"]), ("Climate", ["fglair", "tuya", "heatplan"]),
-                ("Home", ["velux", "rain", "history"]),
+                ("Home", ["velux", "rain", "history", "newdevices"]),
                 ("Appliances", ["aeg", "homeconnect", "samsung", "irobot"]), ("Voice", ["echo"]),
                 ("Network", ["unifi"]), ("Car", ["skoda"])]
 SETUP_CSS = SETUP_HTML.split("<style>", 1)[1].split("</style>", 1)[0] + (
@@ -5199,6 +5199,19 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
         else:
             summary, lines = "off", []
         out.append(("history", "Local history", summary, lines))
+
+        # New device watch
+        if claude_cfg(cfg).get("notify_new_devices"):
+            try:
+                known = json.loads(NEW_DEVICES_FILE.read_text(encoding="utf-8"))
+                summary = f"on, {len(known)} device(s) known"
+            except (OSError, ValueError):
+                summary = "on, first check still to come"
+            lines = ["A new device gives a notification in the Alexa app" if ECHO_NOW is not None
+                     else "Amazon Echo is not connected: a new device is only written in the bridge log"]
+        else:
+            summary, lines = "off", []
+        out.append(("newdevices", "New device notification", summary, lines))
         out.append(("claude", "Claude on web and phone", claude_setup_summary(cfg)[0], []))
         if os.name == "nt" or NETPROFILE["public"] is not None:
             summary, lines = netprofile_summary()
@@ -5319,7 +5332,8 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
                 .replace("{rain_p_openmeteo}", " selected" if rb.get("provider") == "openmeteo" else "")
                 .replace("{rain_radius}", html.escape(str(rb.get("radius_m", int(float(rb.get("radius_km") or 0) * 1000)))))
                 .replace("{rain_thr}", html.escape(str(rb.get("threshold", RAIN_THRESHOLD))))
-                .replace("{heatplan_card}", heatplan_card(blocks.get("heatplan", "")) + history_card(blocks.get("history", "")))
+                .replace("{heatplan_card}", heatplan_card(blocks.get("heatplan", "")) + history_card(blocks.get("history", ""))
+                         + newdevices_card(blocks.get("newdevices", "")))
                 .replace("{velux_ip}", html.escape(str((load_config().get("velux") or {}).get("gateway_ip", ""))))
                 .replace("{tuya_saved}", html.escape(tuya_saved))
                 .replace("{echo_domains}", "".join(
@@ -5424,6 +5438,10 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
             log.info("[setup] %s: every %s s", name, sec)
             # the running source picks it up at its next update; restart it so it applies now
             section = name
+        elif section == "newdevices":
+            cfg.setdefault("claude", {})["notify_new_devices"] = bool(form.get("enabled"))
+            save_config(cfg)
+            log.info("[setup] new device notification %s", "on" if form.get("enabled") else "off")
         elif section == "history":
             c = cfg.setdefault("claude", {})
             c["history"] = bool(form.get("enabled"))
@@ -7687,6 +7705,18 @@ def history_card(status: str = "") -> str:
             'Keep the history</label>'
             f'<label>Size limit in GB</label><input name="max_gb" type="number" min="1" max="500" value="{history_max_bytes() // 1024 ** 3 or 1}">'
             '<button type="submit">Save history</button></form>'
+            '<p class="top"><a href="#top">Back to the overview</a></p></div>\n')
+
+
+def newdevices_card(status: str = "") -> str:
+    on = claude_cfg().get("notify_new_devices")
+    return ('<div class="card"><h3 id="newdevices">New device notification (optional)</h3>' + status +
+            '<p>Checks SmartThings every 10 minutes. A device that was added gives a notification in the Alexa app '
+            '(needs the Amazon Echo part) and a line in the bridge log. Needs the SmartThings login of the Claude part.</p>'
+            '<form method="post"><input type="hidden" name="section" value="newdevices">'
+            f'<label><input type="checkbox" name="enabled" value="1" style="width:auto"{" checked" if on else ""}> '
+            'Tell me about new devices</label>'
+            '<button type="submit">Save</button></form>'
             '<p class="top"><a href="#top">Back to the overview</a></p></div>\n')
 
 
