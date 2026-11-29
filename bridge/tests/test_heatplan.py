@@ -16,7 +16,7 @@ def at(h, m=0, day=10):
 
 def test_cfg_and_window():
     h = sb.heatplan_cfg(CFG)
-    assert h["options"] == {"Away": 18.0, "Home": None, "Fire": 18.5, "Odd": None} and (h["from"], h["until"]) == (780, 0)
+    assert h["options"] == {"Away": 18.0, "Home": None, "Fire": 18.5, "Odd": None} and (h["from"], h["until"], h["lead"]) == (780, 0, 6.0)
     assert sb.heatplan_cfg({}) is None and sb.heatplan_cfg({"heat_plan": {"device": "x", "options": {}}}) is None
     assert sb.heatplan_window(at(9), 780, 0) == (at(13), at(0, day=11))        # before: the coming window
     assert sb.heatplan_window(at(20), 780, 0) == (at(13), at(0, day=11))       # inside
@@ -134,3 +134,38 @@ def test_calendar_sources(monkeypatch):
     assert sb.heatplan_cal_picks(h, {"Fire": ["haard"]}, text, dt.date(2026, 11, 10)) == {"2026-11-10": "Fire"}
     text = sb.etesync_ics("https://e", "SESSION")
     assert sb.heatplan_cal_picks(h, {"Fire": ["haard", "fire"]}, text, dt.date(2026, 11, 10)) == {"2026-11-10": "Fire", "2026-11-11": "Fire"}
+
+
+def test_calendar_windows():
+    """An appointment with a time moves the window: earlier in the day today, the usual evening tomorrow."""
+    import datetime as dt
+    ics = """BEGIN:VCALENDAR
+BEGIN:VEVENT
+SUMMARY:Openhaard
+DTSTART;TZID=Europe/Amsterdam:20261129T190000
+DTEND;TZID=Europe/Amsterdam:20261129T230000
+RRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=MO,TU,WE,FR,SA,SU
+END:VEVENT
+BEGIN:VEVENT
+SUMMARY:Openhaard
+DTSTART;TZID=Europe/Amsterdam:20261129T100000
+DTEND;TZID=Europe/Amsterdam:20261129T190000
+END:VEVENT
+BEGIN:VEVENT
+SUMMARY:Haard
+DTSTART;VALUE=DATE:20261201
+DTEND;VALUE=DATE:20261202
+END:VEVENT
+END:VCALENDAR
+"""
+    h = sb.heatplan_cfg(CFG)
+
+    def ts(d, hh, mm=0):
+        return dt.datetime(2026, 11 if d > 20 else 12, d, hh, mm).timestamp()
+    w = sb.heatplan_cal_windows(h, {"Fire": ["openhaard", "haard"]}, ics, dt.date(2026, 11, 29), 6)
+    assert [(x["opt"], x["starts"], x["ends"]) for x in w] == [
+        ("Fire", ts(29, 4), ts(29, 23)),              # today: 10:00 minus 6 hours, joined with the evening
+        ("Fire", ts(30, 13), ts(30, 23)),             # tomorrow: the evening only, 19:00 minus 6 hours
+        ("Fire", ts(1, 13), ts(2, 0))]                # all day on 1-12: the times of the plan (joined with that evening)
+    w = sb.heatplan_cal_windows(h, {"Fire": ["openhaard"]}, ics, dt.date(2026, 12, 3), 2)
+    assert [(x["starts"], x["ends"]) for x in w] == [(ts(2, 17), ts(2, 23)), (ts(4, 17), ts(4, 23)), (ts(5, 17), ts(5, 23))]   # no Thursday

@@ -248,7 +248,7 @@ def test_every_part_is_in_the_overview():
         assert sb.load_config()["claude"] == {"history": False, "history_max_gb": 10}
         r = await c.post("/setup", data={"section": "heatplan_plan", "device": "Floor 2", "from": "14:00", "until": "23:30", "sp_0": "18,5"},
                          headers=o, allow_redirects=False)
-        assert r.status == 302 and sb.load_config()["heat_plan"] == {"device": "Floor 2", "options": {"Fire": 18.5}, "from": "14:00", "until": "23:30"}
+        assert r.status == 302 and sb.load_config()["heat_plan"] == {"device": "Floor 2", "options": {"Fire": 18.5}, "from": "14:00", "until": "23:30", "lead_hours": 6.0}
         r = await c.post("/setup", data={"section": "heatplan_plan", "device": "Floor 2", "from": "x", "until": "23:30"}, headers=o, allow_redirects=False)
         assert r.status == 400
         page = await (await c.get("/setup")).text()

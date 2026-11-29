@@ -84,7 +84,7 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 
-VERSION = "2026-11-29t"
+VERSION = "2026-11-29u"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -5193,6 +5193,10 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
             src = heatplan_cal_source(cfg.get("heat_plan") or {})
             lines = [f"{hp['device']}: " + ", ".join(f"{k} {v:g}" if v is not None else k for k, v in hp["options"].items())
                      + f", from {hp['from'] // 60:02d}:{hp['from'] % 60:02d} until {hp['until'] // 60:02d}:{hp['until'] % 60:02d}"]
+            if st.get("pick") and st.get("ends"):
+                lines.append(f"{st['pick']}: thermostat from " + time.strftime("%a %H:%M", time.localtime(st.get("starts") or 0))
+                             + " until " + time.strftime("%a %H:%M", time.localtime(st["ends"]))
+                             + (" (calendar)" if st.get("by") == "calendar" else " (picked by hand)"))
             if st.get("applied") is not None:
                 lines.append(f"Setpoint now set by the plan: {st['applied']:g}")
             if src:
@@ -5483,7 +5487,11 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
                     opts[opt] = max(5.0, min(30.0, float(v))) if v else None
                 except ValueError:
                     return web.Response(status=400, text=f"the temperature for {opt} is not a number")
-            h.update({"device": dev, "from": frm, "until": until, "options": opts})
+            try:
+                lead = max(0.0, min(24.0, float(str(form.get("lead_hours", hp["lead"])).replace(",", "."))))
+            except ValueError:
+                return web.Response(status=400, text="the hours before an appointment are not a number")
+            h.update({"device": dev, "from": frm, "until": until, "options": opts, "lead_hours": lead})
             save_config(cfg)
             log.info("[setup] heat plan saved")
         elif section == "heatplan_words":
@@ -5541,7 +5549,7 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
                 h["calendar"] = new
                 note = "link saved"
             save_config(cfg)
-            HEATPLAN_CAL.update(fetched=0.0, error=None, picks={})
+            HEATPLAN_CAL.update(fetched=0.0, error=None, windows=[])
             log.info("[setup] heat plan calendar: %s", note)
         elif section == "buienradar":
             b = cfg.setdefault("buienradar", {})
@@ -7463,11 +7471,16 @@ def heatplan_cfg(cfg: dict[str, Any] | None = None) -> dict[str, Any] | None:
         except (TypeError, ValueError):
             opts[str(k)[:40]] = None
 
+    try:
+        lead = max(0.0, min(24.0, float(h.get("lead_hours", 6))))
+    except (TypeError, ValueError):
+        lead = 6.0
+
     def hm(v: Any, d: int) -> int:
         m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*", str(v or ""))
         return (int(m.group(1)) % 24) * 60 + int(m.group(2)) % 60 if m else d
     return {"name": str(h.get("name") or "Heat plan")[:60], "device": str(h["device"]), "none": str(h.get("none") or "-")[:40],
-            "options": opts, "from": hm(h.get("from"), 13 * 60), "until": hm(h.get("until"), 0)}
+            "options": opts, "from": hm(h.get("from"), 13 * 60), "until": hm(h.get("until"), 0), "lead": lead}
 
 
 def heatplan_window(t: float, frm: int, until: int) -> tuple[float, float]:
@@ -7524,13 +7537,14 @@ def heatplan_step(h: dict[str, Any], s: dict[str, Any], now: float, current: flo
     if not pick:
         s.pop("starts", None)
         s.pop("ends", None)
+        s.pop("by", None)
     return s, send
 
 
 # The heat plan can read a calendar: a published ICS link (Outlook, Google, ...). An appointment with the name of an
 # option in its title (or one of "calendar_words": {"Fire": ["stoken", "haard"]}) picks that option for that day.
 # A pick made by hand that day wins. Only the option per day is kept: titles and the link are never logged.
-HEATPLAN_CAL: dict[str, Any] = {"fetched": 0.0, "error": None, "picks": {}}
+HEATPLAN_CAL: dict[str, Any] = {"fetched": 0.0, "error": None, "windows": []}
 HEATPLAN_CAL_EVERY = 1800
 ICS_DAYS = {"MO": 0, "TU": 1, "WE": 2, "TH": 3, "FR": 4, "SA": 5, "SU": 6}
 
@@ -7548,6 +7562,17 @@ def ics_events(text: str) -> list[dict[str, Any]]:
             lines[-1] += raw[1:]
         else:
             lines.append(raw)
+
+    def moment(value: str) -> dt.datetime | None:
+        """The local date and time of a value with a time (None for a date only)."""
+        m = re.fullmatch(r"(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z)?", value.strip())
+        if not m:
+            return None
+        try:
+            t = dt.datetime(*(int(m.group(i)) for i in range(1, 7)))
+            return t.replace(tzinfo=dt.timezone.utc).astimezone().replace(tzinfo=None) if m.group(7) else t
+        except ValueError:
+            return None
 
     def when(params: str, value: str) -> tuple[dt.date, bool] | None:
         m = re.fullmatch(r"(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})(Z)?)?", value.strip())
@@ -7581,15 +7606,17 @@ def ics_events(text: str) -> list[dict[str, Any]]:
             name, _, params = head.partition(";")
             name = name.upper()
             if name == "SUMMARY":
-                ev["summary"] = value.replace("\\,", ",").replace("\;", ";").replace("\\n", " ").replace("\\\\", "\\")
+                ev["summary"] = value.replace("\\,", ",").replace("\\;", ";").replace("\\n", " ").replace("\\\\", "\\")
             elif name == "DTSTART":
                 w = when(params, value)
                 if w:
                     ev["start"] = w[0]
+                    ev["t0"] = moment(value)
             elif name == "DTEND":
                 w = when(params, value)
                 if w:        # an all-day end is the day after; a timed end at 00:00 also belongs to the day before
                     ev["end"] = w[0] - dt.timedelta(days=1) if (w[1] or re.search(r"T000000Z?$", value.strip())) else w[0]
+                    ev["t1"] = moment(value)
             elif name == "EXDATE":
                 for v in value.split(","):
                     w = when(params, v)
@@ -7657,6 +7684,42 @@ def heatplan_words(opt: str, words: Any) -> list[str]:
     got = (words or {}).get(opt) if isinstance(words, dict) else None
     got = [str(w).strip().lower() for w in got if str(w).strip()] if isinstance(got, list) else []
     return list(dict.fromkeys(got)) or [opt.lower()]
+
+
+def heatplan_cal_windows(h: dict[str, Any], words: Any, text: str, today: dt.date, lead_hours: float) -> list[dict[str, Any]]:
+    """When the calendar wants which option: [{"opt", "starts", "ends"}] (epoch seconds), oldest first, for yesterday
+    up to the day after tomorrow. An appointment with a time: from lead_hours before its start until its end. An
+    all-day appointment: the from and until of the plan on that day. Windows of one option that touch are joined."""
+    look = [(_norm(w), opt) for opt in h["options"] for w in heatplan_words(opt, words)]
+    lead = dt.timedelta(hours=max(0.0, min(24.0, lead_hours)))
+    found: list[dict[str, Any]] = []
+    for ev in ics_events(text):
+        title = _norm(ev["summary"])
+        opt = next((o for w, o in look if re.search(r"(?<!\w)" + re.escape(w) + r"(?!\w)", title)), None)
+        if not opt:
+            continue
+        first = {**ev, "end": ev["start"]}                       # an occurrence starts on a day, however long it lasts
+        for n in range(-1, 3):
+            day = today + dt.timedelta(days=n)
+            if not ics_on(first, day):
+                continue
+            t0, t1 = ev.get("t0"), ev.get("t1")
+            if t0 is None:                                       # all day
+                lo = time.mktime((day.year, day.month, day.day, h["from"] // 60, h["from"] % 60, 0, 0, 0, -1))
+                hi = lo + (((h["until"] - h["from"]) % 1440) or 1440) * 60 + (ev["end"] - ev["start"]).days * 86400
+            else:
+                a = dt.datetime.combine(day, t0.time())
+                b = a + (t1 - t0 if t1 and t1 > t0 else dt.timedelta(hours=1))
+                lo, hi = (a - lead).timestamp(), b.timestamp()
+            found.append({"opt": opt, "starts": lo, "ends": hi})
+    found.sort(key=lambda w: (w["starts"], w["ends"]))
+    out: list[dict[str, Any]] = []
+    for w in found:
+        if out and out[-1]["opt"] == w["opt"] and w["starts"] <= out[-1]["ends"]:
+            out[-1]["ends"] = max(out[-1]["ends"], w["ends"])
+        else:
+            out.append(dict(w))
+    return out
 
 
 def heatplan_cal_picks(h: dict[str, Any], words: Any, text: str, today: dt.date) -> dict[str, str]:
@@ -7730,7 +7793,7 @@ async def heatplan_cal_refresh(h: dict[str, Any]) -> None:
     raw = load_config().get("heat_plan") or {}
     src = heatplan_cal_source(raw)
     if not src:
-        HEATPLAN_CAL.update(picks={}, error=None)
+        HEATPLAN_CAL.update(windows=[], error=None)
         return
     if time.time() - HEATPLAN_CAL["fetched"] < HEATPLAN_CAL_EVERY:
         return
@@ -7747,8 +7810,9 @@ async def heatplan_cal_refresh(h: dict[str, Any]) -> None:
                     text = (await r.content.read(8 * 1024 * 1024)).decode("utf-8", "replace")
         if "BEGIN:VCALENDAR" not in text:
             raise RuntimeError("not a calendar")
-        HEATPLAN_CAL.update(picks=heatplan_cal_picks(h, raw.get("calendar_words"), text, dt.date.today()), error=None)
-        log.info("[heatplan] calendar read: %d day(s) with a pick", len(HEATPLAN_CAL["picks"]))
+        HEATPLAN_CAL.update(windows=heatplan_cal_windows(h, raw.get("calendar_words"), text, dt.date.today(), h["lead"]),
+                            error=None)
+        log.info("[heatplan] calendar read: %d time(s) with a pick", len(HEATPLAN_CAL["windows"]))
     except asyncio.CancelledError:
         raise
     except BaseException as ex:  # noqa: BLE001
@@ -7847,7 +7911,11 @@ def heatplan_card(status: str = "") -> str:
                 + "".join(f'<label>Temperature for {html.escape(opt)} (empty = leave the thermostat alone)</label>'
                           f'<input name="sp_{i}" type="number" step="0.5" min="5" max="30" value="{"" if v is None else f"{v:g}"}">'
                           for i, (opt, v) in enumerate(hp["options"].items()))
-                + '<button type="submit">Save plan</button></form>')
+                + '<label>Calendar appointment with a time: start this many hours before it</label>'
+                f'<input name="lead_hours" type="number" step="0.5" min="0" max="24" value="{hp["lead"]:g}" required>'
+                '<p class="hint">Picked by hand or an all-day appointment: the two times above. An appointment with a '
+                'time: from these hours before its start until its end.</p>'
+                '<button type="submit">Save plan</button></form>')
     remove = ('<form method="post"><input type="hidden" name="section" value="heatplan_calendar">'
               '<input type="hidden" name="clear" value="1"><button type="submit">Remove the calendar</button></form>') if src else ""
     return ('<div class="card part" id="heatplan" style="overflow-wrap:anywhere"><h3>' + html.escape(hp["name"]) + ' (heat plan)</h3>'
@@ -7878,11 +7946,13 @@ async def heatplan_run(pick: str | None = None) -> None:
                 s["pick"] = None
         elif now >= float(s.get("hand") or 0):
             await heatplan_cal_refresh(h)
-            cal = HEATPLAN_CAL["picks"].get(dt.date.fromtimestamp(start).isoformat())
-            if cal in h["options"] and (s.get("pick") != cal or float(s.get("ends") or 0) != end):
-                s.update(pick=cal, starts=start, ends=end, by="calendar")
-                log.info("[heatplan] %s picked by the calendar", cal)
-            elif not cal and s.get("by") == "calendar" and float(s.get("ends") or 0) == end and HEATPLAN_CAL["error"] is None \
+            cal = next((w for w in HEATPLAN_CAL["windows"] if w["ends"] > now and w["opt"] in h["options"]), None)
+            if cal and (s.get("pick"), s.get("starts"), s.get("ends")) != (cal["opt"], cal["starts"], cal["ends"]):
+                s.update(pick=cal["opt"], starts=cal["starts"], ends=cal["ends"], by="calendar")
+                log.info("[heatplan] %s picked by the calendar, from %s until %s", cal["opt"],
+                         time.strftime("%d-%m %H:%M", time.localtime(cal["starts"])),
+                         time.strftime("%d-%m %H:%M", time.localtime(cal["ends"])))
+            elif not cal and s.get("by") == "calendar" and HEATPLAN_CAL["error"] is None \
                     and heatplan_cal_source(load_config().get("heat_plan") or {}):
                 s["pick"] = None                              # the appointment is gone
                 s.pop("by", None)
