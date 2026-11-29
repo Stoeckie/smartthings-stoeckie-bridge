@@ -254,7 +254,7 @@ def test_every_part_is_in_the_overview():
         page = await (await c.get("/setup")).text()
         assert page.index('id="tuya"') < page.index('id="heatplan"') < page.index('id="velux"')    # card order = overview order
         order = re.findall(r'<a class="item[^"]*" href="#([^"]+)"', page)
-        assert order == [x for x in re.findall(r'<h3 id="([^"]+)"', page)]
+        assert list(dict.fromkeys(order)) == re.findall(r'<h3 id="([^"]+)"', page)   # the Windows network tile also opens #hub
         r = await c.post("/setup", data={"section": "newdevices", "enabled": "1"}, headers=o, allow_redirects=False)
         assert r.status == 302 and sb.load_config()["claude"]["notify_new_devices"] is True
         r = await c.post("/setup", data={"section": "newdevices"}, headers=o, allow_redirects=False)
