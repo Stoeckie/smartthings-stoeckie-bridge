@@ -84,7 +84,7 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 
-VERSION = "2026-11-29j"
+VERSION = "2026-11-29k"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -5451,6 +5451,19 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
                 c["history_max_gb"] = 10
             save_config(cfg)
             log.info("[setup] local history %s, limit %s GB", "on" if c["history"] else "off", c["history_max_gb"])
+        elif section == "heatplan_words":
+            hp = heatplan_cfg(cfg)
+            if not hp:
+                return web.Response(status=400, text="there is no heat_plan in config.json")
+            words: dict[str, list[str]] = {}
+            for i, opt in enumerate(hp["options"]):
+                got = list(dict.fromkeys(w.strip().lower()[:40] for w in str(form.get(f"w_{i}", "")).split(",") if w.strip()))[:20]
+                if got:
+                    words[opt] = got
+            cfg["heat_plan"]["calendar_words"] = words
+            save_config(cfg)
+            HEATPLAN_CAL.update(fetched=0.0)
+            log.info("[setup] heat plan calendar words saved")
         elif section == "heatplan_calendar":
             h = cfg.get("heat_plan")
             if not isinstance(h, dict):
@@ -7743,6 +7756,10 @@ def heatplan_card(status: str = "") -> str:
         f"<li><b>{html.escape(opt)}</b>: " + html.escape(", ".join(
             dict.fromkeys(str(w).strip().lower() for w in [opt, *(cw.get(opt) if isinstance(cw.get(opt), list) else [])]
                           if str(w).strip()))) + "</li>" for opt in hp["options"])
+    fields = "".join(
+        f'<label>Extra words for {html.escape(opt)} (commas between them; the name itself always counts)</label>'
+        f'<input name="w_{i}" value="' + html.escape(", ".join(str(w) for w in (cw.get(opt) if isinstance(cw.get(opt), list) else [])))
+        + '">' for i, opt in enumerate(hp["options"]))
     try:
         import etebase  # noqa: F401
         ete = ""
@@ -7752,8 +7769,9 @@ def heatplan_card(status: str = "") -> str:
             + status + f'<p>{html.escape(str(raw.get("name") or "Heat plan"))}: {state}.</p>'
             '<p>An appointment with one of these words in its title picks that option for that day (whole words, capitals '
             'do not matter):</p><ul>' + words + '</ul>'
-            '<p>A pick made by hand that day wins. More words: "calendar_words" under "heat_plan" in config.json. '
-            'Links and logins are stored in config.json and never shown or logged.</p>'
+            '<form method="post"><input type="hidden" name="section" value="heatplan_words">' + fields +
+            '<button type="submit">Save words</button></form>'
+            '<p>A pick made by hand that day wins. Links and logins are stored in config.json and never shown or logged.</p>'
             '<ul><li>Outlook: Settings, Calendar, Shared calendars, Publish a calendar, ICS link.</li>'
             '<li>Google: Settings of the calendar, Integrate calendar, Secret address in iCal format.</li>'
             '<li>Nextcloud: share link of the calendar with ?export behind it, or the calendar address '

@@ -199,6 +199,10 @@ def test_heatplan_calendar_link():
         page = await (await c.get("/setup")).text()
         assert "a calendar link is saved" in page and "zq9hidden" not in page       # the link is never shown
         assert "<li><b>Fire</b>: fire</li>" in page
+        r = await c.post("/setup", data={"section": "heatplan_words", "w_0": " Stoken, haard ,stoken,"}, headers=o, allow_redirects=False)
+        assert r.status == 302 and sb.load_config()["heat_plan"]["calendar_words"] == {"Fire": ["stoken", "haard"]}
+        page = await (await c.get("/setup")).text()
+        assert "<li><b>Fire</b>: fire, stoken, haard</li>" in page and 'name="w_0" value="stoken, haard"' in page
         assert (await post(url="", username="me", password="zq9pw")).status == 302   # empty link keeps it, login added
         cal = sb.load_config()["heat_plan"]["calendar"]
         assert cal["url"].endswith("a.ics") and cal["username"] == "me" and cal["password"] == "zq9pw"
