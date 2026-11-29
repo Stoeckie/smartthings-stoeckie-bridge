@@ -392,3 +392,42 @@ def test_new_devices(monkeypatch, tmp_path):
     assert asyncio.run(sb.new_devices_once()) == [c]
     assert pushed == [("SmartThings: new device", "New in SmartThings: C. Ask Claude to name it and put it in a room.")]
     assert asyncio.run(sb.new_devices_once()) == [] and len(pushed) == 1
+
+
+def test_device_delete_and_driver_remove(monkeypatch):
+    devs = [{"deviceId": "d1", "label": "Sonos", "type": "LAN", "roomId": "r1", "lan": {"driverId": "son", "hubId": "h1"}},
+            {"deviceId": "d2", "label": "Sonos Living", "type": "LAN", "roomId": "r1", "lan": {"driverId": "son", "hubId": "h2"}},
+            {"deviceId": "h1", "label": "Hub Office", "type": "HUB"}]
+    cache = {"loc": {"locationId": "L"}, "rooms": [{"roomId": "r1", "name": "Outside"}], "devices": devs, "t": 1}
+    calls = []
+
+    async def load(force=False):
+        return cache
+
+    async def hubs(force=False):
+        return [{"name": "Hub Office", "id": "h1"}, {"name": "Hub Home", "id": "h2"}]
+
+    async def fake(method, url, data=None, ctype=None, body=None):
+        calls.append((method, url))
+        if method == "GET":
+            return [{"driverId": "son", "name": "Sonos"}, {"driverId": "x", "name": "Wemo"}]
+        if method == "DELETE" and "/devices/" in url:
+            devs[:] = [d for d in devs if not url.endswith("/" + d["deviceId"])]
+        return {}
+    monkeypatch.setattr(sb.ST_CLOUD, "load", load)
+    monkeypatch.setattr(sb, "admin_hubs", hubs)
+    monkeypatch.setattr(sb, "admin_st_raw", fake)
+    for bad in ({"id": "d1", "name": "Sonos Living"}, {"id": "Sonos", "name": "Sonos"}, {"id": "h1", "name": "Hub Office"}):
+        with pytest.raises(ValueError):
+            asyncio.run(sb.admin_device_delete(bad))
+    with pytest.raises(ValueError, match="still used on Hub Office by: Sonos"):
+        asyncio.run(sb.admin_driver_remove({"hub": "hub office", "driver": "sonos"}))
+    assert not [c for c in calls if c[0] == "DELETE"]
+    r = asyncio.run(sb.admin_device_delete({"id": "d1", "name": "Sonos"}))
+    assert r["deleted"] == {"id": "d1", "name": "Sonos", "type": "LAN", "room": "Outside"}
+    r = asyncio.run(sb.admin_driver_remove({"hub": "Hub Office", "driver": "Sonos"}))
+    assert r["removed"] == {"driver": "Sonos", "driverId": "son", "hub": "Hub Office"}
+    assert calls[-1] == ("DELETE", "https://api.smartthings.com/hubdevices/h1/drivers/son")
+    with pytest.raises(ValueError):
+        asyncio.run(sb.admin_driver_remove({"hub": "Hub TV", "driver": "Sonos"}))
+    assert {"device_delete", "driver_remove"} <= sb.ADMIN_NAMES

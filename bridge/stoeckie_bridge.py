@@ -84,7 +84,7 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 
-VERSION = "2026-11-29v"
+VERSION = "2026-11-29w"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -8286,6 +8286,57 @@ async def admin_device_rename(a: dict[str, Any]) -> dict[str, Any]:
     return {"id": d["deviceId"], "was": old, "now": now}
 
 
+def device_driver_hub(d: dict[str, Any]) -> tuple[str | None, str | None]:
+    """(driverId, hubId) of a device from the SmartThings device list (lan, zigbee, zwave, matter, ...)."""
+    for k in ("lan", "zigbee", "zwave", "matter", "edgeChild"):
+        x = d.get(k)
+        if isinstance(x, dict) and x.get("driverId"):
+            return x.get("driverId"), x.get("hubId") or d.get("parentDeviceId")
+    return None, None
+
+
+async def admin_device_delete(a: dict[str, Any]) -> dict[str, Any]:
+    """Delete one device. Only by its exact id, and the name has to match too, so a loose name can never remove the
+    wrong device. Hubs are refused."""
+    c = await ST_CLOUD.load(True)
+    did, name = str(a.get("id") or "").strip(), " ".join(str(a.get("name") or "").split())
+    d = next((x for x in c.get("devices") or [] if x.get("deviceId") == did), None)
+    if not d:
+        raise ValueError("no device with this id")
+    if _label(d) != name:
+        raise ValueError(f"name does not match: the device with this id is called {_label(d)}")
+    if d.get("type") == "HUB":
+        raise ValueError("a hub is not deleted with this tool")
+    await admin_st_raw("DELETE", f"https://api.smartthings.com/devices/{did}")
+    ST_CLOUD.cache["t"] = 0
+    log.info("[admin] device deleted: %s (%s, %s)", name, d.get("type"), _room(c, d.get("roomId")))
+    return {"deleted": {"id": did, "name": name, "type": d.get("type"), "room": _room(c, d.get("roomId"))}}
+
+
+async def admin_driver_remove(a: dict[str, Any]) -> dict[str, Any]:
+    """Uninstall a driver from one hub. Refused while a device on that hub still uses it."""
+    hubs = await admin_hubs(True)
+    want = str(a.get("hub") or "").strip()
+    hub = next((h for h in hubs if h["id"] == want or _norm(h["name"]) == _norm(want)), None)
+    if not hub:
+        raise ValueError("hub: one of " + ", ".join(h["name"] for h in hubs))
+    installed = await admin_st_raw("GET", f"https://api.smartthings.com/hubdevices/{hub['id']}/drivers") or []
+    installed = installed.get("items", []) if isinstance(installed, dict) else installed
+    dw = str(a.get("driver") or "").strip()
+    drv = [x for x in installed if x.get("driverId") == dw or _norm(x.get("name")) == _norm(dw)]
+    if len(drv) != 1:
+        raise ValueError(f"driver: {len(drv)} match(es) on {hub['name']}; use the driverId")
+    drv = drv[0]
+    c = await ST_CLOUD.load(True)
+    users = [_label(d) for d in c.get("devices") or [] if device_driver_hub(d) == (drv["driverId"], hub["id"])]
+    if users:
+        raise ValueError(f"still used on {hub['name']} by: " + ", ".join(sorted(users)))
+    await admin_st_raw("DELETE", f"https://api.smartthings.com/hubdevices/{hub['id']}/drivers/{drv['driverId']}")
+    ADMIN_STATE["hubs_t"] = 0
+    log.info("[admin] driver %s removed from %s", drv.get("name"), hub["name"])
+    return {"removed": {"driver": drv.get("name"), "driverId": drv["driverId"], "hub": hub["name"]}}
+
+
 NEW_DEVICES_FILE = DATA / "known-devices.json"
 NEW_DEVICES_EVERY = 600
 
@@ -8586,6 +8637,14 @@ ADMIN_TOOLS = [
      "enough). Routines and the device itself stay as they are.",
      "inputSchema": {"type": "object", "properties": {"device": {"type": "string"}, "name": {"type": "string"},
                      "room": {"type": "string"}}, "required": ["device"]}},
+    {"name": "device_delete", "description": "Admin: delete a device from SmartThings. Only after the owner confirmed "
+     "this device in the chat. id = the exact device id, name = its current name (both must match). Hubs are refused.",
+     "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "name": {"type": "string"}},
+                     "required": ["id", "name"]}},
+    {"name": "driver_remove", "description": "Admin: uninstall an Edge driver from one hub (hub = name or id, "
+     "driver = name or driverId). Refused while a device on that hub still uses it. Only after the owner agreed.",
+     "inputSchema": {"type": "object", "properties": {"hub": {"type": "string"}, "driver": {"type": "string"}},
+                     "required": ["hub", "driver"]}},
     {"name": "pve_vms", "description": "Admin: Proxmox host Stoeck: node status and every VM (vmid, name, status, "
      "cpu, memory, uptime).", "inputSchema": _OBJ},
     {"name": "pve_exec", "description": "Admin: run a bash command inside a Proxmox VM through the QEMU guest agent "
@@ -8645,6 +8704,10 @@ async def admin_tool(name: str, a: dict) -> Any:
         return await admin_st_get(a)
     if name == "device_rename":
         return await admin_device_rename(a)
+    if name == "device_delete":
+        return await admin_device_delete(a)
+    if name == "driver_remove":
+        return await admin_driver_remove(a)
     if name == "pve_vms":
         return await admin_pve_vms(a)
     if name == "pve_exec":
