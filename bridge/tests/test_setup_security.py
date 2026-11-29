@@ -203,14 +203,16 @@ def test_heatplan_calendar_link():
         assert cal["url"].endswith("a.ics") and cal["username"] == "me" and cal["password"] == "zq9pw"
         page = await (await c.get("/setup")).text()
         assert "(with login)" in page and "zq9pw" not in page
-        assert (await post(kind="etesync", server="https://e.example", username="", password="")).status == 400
+        r = await post(kind="etesync", server="https://e.example", username="me", password="")
+        assert r.status == 400 and "the password" in await r.text() and "user name" not in await r.text()
+        assert (await post(kind="etesync", server="e x", username="me", password="p")).status == 400
         seen = {}
 
         def login(server, user, pw):
             seen.update(server=server, user=user)
             return "SESSION"
         old, sb.etesync_login = sb.etesync_login, login
-        assert (await post(kind="etesync", server="https://e.example", username="me", password="zq9pw", name="Home")).status == 302
+        assert (await post(kind="etesync", server="e.example", username="me", password="zq9pw", name="Home")).status == 302
         sb.etesync_login = old
         assert sb.load_config()["heat_plan"]["calendar"] == {"kind": "etesync", "server": "https://e.example",
                                                              "session": "SESSION", "name": "Home"}

@@ -84,7 +84,7 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 
-VERSION = "2026-11-29h"
+VERSION = "2026-11-29i"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -5462,9 +5462,15 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
                 note = "removed"
             elif kind == "etesync":
                 server = str(form.get("server", "")).strip() or "https://api.etebase.com"
+                if "://" not in server:
+                    server = "https://" + server
                 user, pw = str(form.get("username", "")).strip(), str(form.get("password", ""))
-                if not re.fullmatch(r"https?://[A-Za-z0-9.\-\[\]:]+(/\S*)?", server) or not user or not pw:
-                    return web.Response(status=400, text="enter the server (https://...), the user name and the password")
+                if not re.fullmatch(r"https?://[A-Za-z0-9.\-\[\]:]+(/\S*)?", server):
+                    return web.Response(status=400, text="EteSync: the server address is not a web address (https://...)")
+                if not user or not pw:
+                    return web.Response(status=400, text="EteSync: fill in " + " and ".join(
+                        x for x, v in (("the user name", user), ("the password", pw)) if not v)
+                        + " in the EteSync form (the lower one)")
                 try:
                     session = await asyncio.to_thread(etesync_login, server, user, pw)
                 except Exception as ex:  # noqa: BLE001
@@ -7736,7 +7742,6 @@ def heatplan_card(status: str = "") -> str:
         ete = ""
     except Exception:  # noqa: BLE001
         ete = " (not installed in this bridge)"
-    ics = ' selected' if not src or src["kind"] == "ics" else ""
     return ('<div class="card"><h3 id="heatplan">Heat plan calendar (optional)</h3>'
             + status + f'<p>{html.escape(str(raw.get("name") or "Heat plan"))}: {state}.</p>'
             '<p>An appointment with the name of an option in its title picks that option for that day; a pick made by hand '
@@ -7746,17 +7751,24 @@ def heatplan_card(status: str = "") -> str:
             '<li>Nextcloud: share link of the calendar with ?export behind it, or the calendar address '
             '(.../remote.php/dav/calendars/USER/CALENDAR?export) with user name and app password.</li>'
             '<li>EteSync: server, user name and password; only the session is kept, not the password.</li></ul>'
+            '<h4>Calendar link (Outlook, Google, Nextcloud, any ICS)</h4>'
             '<form method="post"><input type="hidden" name="section" value="heatplan_calendar">'
-            f'<label>Calendar</label><select name="kind"><option value="ics"{ics}>Link (Outlook, Google, Nextcloud, any ICS)</option>'
-            f'<option value="etesync"{"" if ics else " selected"}>EteSync{ete}</option></select>'
-            '<label>Link (ICS; leave empty to keep the saved one)</label>'
+            '<input type="hidden" name="kind" value="ics">'
+            '<label>Link (leave empty to keep the saved one)</label>'
             '<input name="url" type="password" autocomplete="off" placeholder="https://.../calendar.ics">'
-            '<label>EteSync server (empty = etebase.com)</label><input name="server" placeholder="https://etesync.example.org">'
-            '<label>EteSync calendar name (empty = all)</label><input name="name">'
-            '<label>User name (EteSync; for a link only when it needs a login)</label><input name="username" autocomplete="off">'
-            '<label>Password</label><input name="password" type="password" autocomplete="off">'
-            '<label><input type="checkbox" name="clear" value="1" style="width:auto"> Remove the saved calendar</label>'
-            '<button type="submit">Save calendar</button></form>'
+            '<label>User name (only when the link needs a login)</label><input name="username" autocomplete="off">'
+            '<label>Password (only when the link needs a login)</label><input name="password" type="password" autocomplete="off">'
+            '<button type="submit">Save calendar link</button></form>'
+            f'<h4>EteSync{ete}</h4>'
+            '<form method="post"><input type="hidden" name="section" value="heatplan_calendar">'
+            '<input type="hidden" name="kind" value="etesync">'
+            '<label>Server (empty = etebase.com)</label><input name="server" placeholder="https://etesync.example.org">'
+            '<label>User name</label><input name="username" autocomplete="off" required>'
+            '<label>Password</label><input name="password" type="password" autocomplete="off" required>'
+            '<label>Calendar name (empty = all calendars)</label><input name="name">'
+            '<button type="submit">Log in to EteSync</button></form>'
+            '<form method="post"><input type="hidden" name="section" value="heatplan_calendar">'
+            '<input type="hidden" name="clear" value="1"><button type="submit" class="sec">Remove the saved calendar</button></form>'
             '<p class="top"><a href="#top">Back to the overview</a></p></div>\n')
 
 
