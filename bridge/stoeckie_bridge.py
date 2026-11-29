@@ -84,7 +84,7 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 
-VERSION = "2026-11-29d"
+VERSION = "2026-11-29e"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -4779,7 +4779,7 @@ Open-Meteo everywhere else. Also available on the Buienradar device in SmartThin
 <label>Rain from (mm/h)</label><input name="threshold" value="{rain_thr}">
 <button type="submit">Save rain radar</button></form>
 <p class="top"><a href="#top">Back to the overview</a></p></div>
-<h2 class="g">Appliances</h2>
+{heatplan_card}<h2 class="g">Appliances</h2>
 <div class="card"><h3 id="aeg">AEG / Electrolux dryer</h3>
 {st_aeg}
 <p>On <b>developer.electrolux.one</b> (sign in with your AEG / Electrolux account) create an API key and generate
@@ -5290,6 +5290,7 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
                 .replace("{rain_p_openmeteo}", " selected" if rb.get("provider") == "openmeteo" else "")
                 .replace("{rain_radius}", html.escape(str(rb.get("radius_m", int(float(rb.get("radius_km") or 0) * 1000)))))
                 .replace("{rain_thr}", html.escape(str(rb.get("threshold", RAIN_THRESHOLD))))
+                .replace("{heatplan_card}", heatplan_card())
                 .replace("{velux_ip}", html.escape(str((load_config().get("velux") or {}).get("gateway_ip", ""))))
                 .replace("{tuya_saved}", html.escape(tuya_saved))
                 .replace("{echo_domains}", "".join(
@@ -5394,6 +5395,20 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
             log.info("[setup] %s: every %s s", name, sec)
             # the running source picks it up at its next update; restart it so it applies now
             section = name
+        elif section == "heatplan_calendar":
+            h = cfg.get("heat_plan")
+            if not isinstance(h, dict):
+                return web.Response(status=400, text="there is no heat_plan in config.json")
+            url = str(form.get("url", "")).strip()
+            if url and not heatplan_cal_url_ok(url):
+                return web.Response(status=400, text="the link has to start with https:// (or webcal://)")
+            if url:
+                h["calendar_url"] = "https://" + url.split("://", 1)[1]
+            elif form.get("clear"):
+                h.pop("calendar_url", None)
+            save_config(cfg)
+            HEATPLAN_CAL.update(fetched=0.0, error=None, picks={})
+            log.info("[setup] heat plan calendar link %s", "saved" if url else ("removed" if form.get("clear") else "unchanged"))
         elif section == "buienradar":
             b = cfg.setdefault("buienradar", {})
             v = {k: form.get(k, "") for k in ("postcode", "housenumber", "address", "location", "radius_m", "threshold",
@@ -7378,6 +7393,194 @@ def heatplan_step(h: dict[str, Any], s: dict[str, Any], now: float, current: flo
     return s, send
 
 
+# The heat plan can read a calendar: a published ICS link (Outlook, Google, ...). An appointment with the name of an
+# option in its title (or one of "calendar_words": {"Fire": ["stoken", "haard"]}) picks that option for that day.
+# A pick made by hand that day wins. Only the option per day is kept: titles and the link are never logged.
+HEATPLAN_CAL: dict[str, Any] = {"fetched": 0.0, "error": None, "picks": {}}
+HEATPLAN_CAL_EVERY = 1800
+ICS_DAYS = {"MO": 0, "TU": 1, "WE": 2, "TH": 3, "FR": 4, "SA": 5, "SU": 6}
+
+
+def heatplan_cal_url_ok(url: str) -> bool:
+    return bool(re.fullmatch(r"(https|webcal)://[A-Za-z0-9.-]+(:\d+)?/\S*", url))
+
+
+def ics_events(text: str) -> list[dict[str, Any]]:
+    """The VEVENTs of an ICS file: {"summary", "start": date, "end": date (last day), "rrule": {..}, "exdates": {date}}.
+    Times with Z are turned into local time; other times are taken as they stand (the calendar's own zone)."""
+    lines: list[str] = []
+    for raw in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if raw[:1] in (" ", "\t") and lines:
+            lines[-1] += raw[1:]
+        else:
+            lines.append(raw)
+
+    def when(params: str, value: str) -> tuple[dt.date, bool] | None:
+        m = re.fullmatch(r"(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})(Z)?)?", value.strip())
+        if not m:
+            return None
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        try:
+            if m.group(4) is None:
+                return dt.date(y, mo, d), True
+            if m.group(7):
+                u = dt.datetime(y, mo, d, int(m.group(4)), int(m.group(5)), int(m.group(6)), tzinfo=dt.timezone.utc)
+                return u.astimezone().date(), False
+            return dt.date(y, mo, d), False
+        except ValueError:
+            return None
+
+    out: list[dict[str, Any]] = []
+    ev: dict[str, Any] | None = None
+    for line in lines:
+        if line == "BEGIN:VEVENT":
+            ev = {"summary": "", "exdates": set(), "rrule": {}}
+        elif line == "END:VEVENT":
+            if ev and ev.get("start"):
+                ev.setdefault("end", ev["start"])
+                if ev["end"] < ev["start"]:
+                    ev["end"] = ev["start"]
+                out.append(ev)
+            ev = None
+        elif ev is not None and ":" in line:
+            head, value = line.split(":", 1)
+            name, _, params = head.partition(";")
+            name = name.upper()
+            if name == "SUMMARY":
+                ev["summary"] = value.replace("\\,", ",").replace("\;", ";").replace("\\n", " ").replace("\\\\", "\\")
+            elif name == "DTSTART":
+                w = when(params, value)
+                if w:
+                    ev["start"] = w[0]
+            elif name == "DTEND":
+                w = when(params, value)
+                if w:        # an all-day end is the day after; a timed end at 00:00 also belongs to the day before
+                    ev["end"] = w[0] - dt.timedelta(days=1) if (w[1] or re.search(r"T000000Z?$", value.strip())) else w[0]
+            elif name == "EXDATE":
+                for v in value.split(","):
+                    w = when(params, v)
+                    if w:
+                        ev["exdates"].add(w[0])
+            elif name == "RRULE":
+                ev["rrule"] = {k.upper(): v for k, _, v in (x.partition("=") for x in value.split(";"))}
+            elif name == "STATUS" and value.strip().upper() == "CANCELLED":
+                ev["cancelled"] = True
+    return out
+
+
+def ics_on(ev: dict[str, Any], day: dt.date) -> bool:
+    """Does this event fall on that day? Repeats: daily, weekly (with days), monthly and yearly on the same date,
+    with interval, until and count."""
+    if ev.get("cancelled") or day in ev["exdates"]:
+        return False
+    start, length = ev["start"], (ev["end"] - ev["start"]).days
+    if start <= day <= ev["end"]:
+        return True
+    r = ev.get("rrule") or {}
+    freq = r.get("FREQ", "").upper()
+    if not freq or day < start:
+        return False
+    try:
+        interval = max(1, int(r.get("INTERVAL") or 1))
+        count = int(r["COUNT"]) if r.get("COUNT") else None
+    except ValueError:
+        return False
+    until = None
+    if r.get("UNTIL"):
+        m = re.match(r"(\d{4})(\d{2})(\d{2})", r["UNTIL"])
+        until = dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+    days = sorted({ICS_DAYS[x[-2:]] for x in r.get("BYDAY", "").upper().split(",") if x[-2:] in ICS_DAYS})
+    n = 0
+    cur = start
+    week0 = start - dt.timedelta(days=start.weekday())
+    while cur <= day and n < 5000:
+        hit = False
+        if freq == "DAILY":
+            hit = (cur - start).days % interval == 0
+        elif freq == "WEEKLY":
+            wk = ((cur - dt.timedelta(days=cur.weekday())) - week0).days // 7
+            hit = wk % interval == 0 and (cur.weekday() in days if days else cur.weekday() == start.weekday())
+        elif freq == "MONTHLY":
+            hit = cur.day == start.day and ((cur.year - start.year) * 12 + cur.month - start.month) % interval == 0
+        elif freq == "YEARLY":
+            hit = (cur.month, cur.day) == (start.month, start.day) and (cur.year - start.year) % interval == 0
+        else:
+            return False
+        if hit:
+            if until and cur > until:
+                return False
+            n += 1
+            if count is not None and n > count:
+                return False
+            if cur <= day <= cur + dt.timedelta(days=length) and cur not in ev["exdates"]:
+                return True
+        cur += dt.timedelta(days=1)
+    return False
+
+
+def heatplan_cal_picks(h: dict[str, Any], words: Any, text: str, today: dt.date) -> dict[str, str]:
+    """{"YYYY-MM-DD": option} for today and tomorrow from the ICS text."""
+    look: list[tuple[str, str]] = []
+    for opt in h["options"]:
+        extra = (words or {}).get(opt) if isinstance(words, dict) else None
+        for w in [opt, *(extra if isinstance(extra, list) else [])]:
+            if str(w).strip():
+                look.append((_norm(w), opt))
+    events = ics_events(text)
+    picks: dict[str, str] = {}
+    for day in (today, today + dt.timedelta(days=1)):
+        for ev in events:
+            title = _norm(ev["summary"])
+            opt = next((o for w, o in look if re.search(r"(?<!\w)" + re.escape(w) + r"(?!\w)", title)), None)
+            if opt and ics_on(ev, day):
+                picks[day.isoformat()] = opt
+                break
+    return picks
+
+
+async def heatplan_cal_refresh(h: dict[str, Any]) -> None:
+    raw = load_config().get("heat_plan") or {}
+    url = raw.get("calendar_url")
+    if not url:
+        HEATPLAN_CAL.update(picks={}, error=None)
+        return
+    if time.time() - HEATPLAN_CAL["fetched"] < HEATPLAN_CAL_EVERY:
+        return
+    HEATPLAN_CAL["fetched"] = time.time()
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
+            async with session.get(url, allow_redirects=False) as r:
+                if r.status != 200:
+                    raise RuntimeError(f"HTTP {r.status}")
+                text = (await r.content.read(8 * 1024 * 1024)).decode("utf-8", "replace")
+        if "BEGIN:VCALENDAR" not in text:
+            raise RuntimeError("not a calendar")
+        HEATPLAN_CAL.update(picks=heatplan_cal_picks(h, raw.get("calendar_words"), text, dt.date.today()), error=None)
+    except Exception as ex:  # noqa: BLE001
+        HEATPLAN_CAL["error"] = (type(ex).__name__ if not isinstance(ex, RuntimeError) else str(ex))[:60]   # never the link
+        log.warning("[heatplan] calendar: %s", HEATPLAN_CAL["error"])
+
+
+def heatplan_card() -> str:
+    raw = load_config().get("heat_plan")
+    if not isinstance(raw, dict) or not heatplan_cfg():
+        return ""
+    state = "a link is saved" if raw.get("calendar_url") else "no link"
+    if raw.get("calendar_url") and HEATPLAN_CAL.get("error"):
+        state += ", last read failed: " + html.escape(str(HEATPLAN_CAL["error"]))
+    return ('<div class="card"><h3 id="heatplan">Heat plan calendar (optional)</h3>'
+            f'<p>{html.escape(str(raw.get("name") or "Heat plan"))}: {state}.</p>'
+            '<p>A published calendar link (ICS). An appointment with the name of an option in its title picks that option '
+            'for that day; a pick made by hand that day wins. The link is a secret: it is stored in config.json and never '
+            'shown or logged.</p>'
+            '<form method="post"><input type="hidden" name="section" value="heatplan_calendar">'
+            '<label>ICS link (leave empty to keep the saved one)</label>'
+            '<input name="url" type="password" autocomplete="off" placeholder="https://outlook.office365.com/owa/calendar/.../calendar.ics">'
+            '<label><input type="checkbox" name="clear" value="1" style="width:auto"> Remove the saved link</label>'
+            '<button type="submit">Save calendar link</button></form>'
+            '<p class="top"><a href="#top">Back to the overview</a></p></div>\n')
+
+
 async def heatplan_run(pick: str | None = None) -> None:
     """Apply the plan now; pick = a new choice from the app (the first option or an unknown one clears it)."""
     h = heatplan_cfg()
@@ -7386,13 +7589,26 @@ async def heatplan_run(pick: str | None = None) -> None:
     async with HEATPLAN_LOCK:
         s = heatplan_state()
         now = time.time()
+        start, end = heatplan_window(now, h["from"], h["until"])
         if pick is not None:
+            s["hand"] = end                                   # a pick by hand (also the first option) holds this window
+            s.pop("by", None)
             if pick in h["options"]:
                 s["pick"] = pick
-                s["starts"], s["ends"] = heatplan_window(now, h["from"], h["until"])
+                s["starts"], s["ends"] = start, end
                 log.info("[heatplan] %s picked", pick)
             else:
                 s["pick"] = None
+        elif now >= float(s.get("hand") or 0):
+            await heatplan_cal_refresh(h)
+            cal = HEATPLAN_CAL["picks"].get(dt.date.fromtimestamp(start).isoformat())
+            if cal in h["options"] and (s.get("pick") != cal or float(s.get("ends") or 0) != end):
+                s.update(pick=cal, starts=start, ends=end, by="calendar")
+                log.info("[heatplan] %s picked by the calendar", cal)
+            elif not cal and s.get("by") == "calendar" and float(s.get("ends") or 0) == end and HEATPLAN_CAL["error"] is None \
+                    and (load_config().get("heat_plan") or {}).get("calendar_url"):
+                s["pick"] = None                              # the appointment is gone
+                s.pop("by", None)
         current = None
         dev_id = None
         if STCloud.configured() and (s.get("pick") or s.get("applied") is not None):

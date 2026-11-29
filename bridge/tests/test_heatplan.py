@@ -46,3 +46,50 @@ def test_steps():
     assert send is None and s5["applied"] is None                                     # changed by hand: left alone
     s6, send = sb.heatplan_step(h, {"pick": "Gone", "applied": None}, at(15), 19.5)
     assert send is None and s6["pick"] is None
+
+
+ICS = """BEGIN:VCALENDAR
+BEGIN:VEVENT
+SUMMARY:Avond stoken\\, met gasten
+DTSTART;TZID=W. Europe Standard Time:20261110T190000
+DTEND;TZID=W. Europe Standard Time:20261110T230000
+END:VEVENT
+BEGIN:VEVENT
+SUMMARY:Haard aan
+DTSTART;VALUE=DATE:20261106
+DTEND;VALUE=DATE:20261107
+RRULE:FREQ=WEEKLY;BYDAY=FR,SA;UNTIL=20261231T000000Z
+EXDATE;VALUE=DATE:20261114
+END:VEVENT
+BEGIN:VEVENT
+SUMMARY:Kostenstoken
+ d bespreken
+DTSTART:20261112T090000Z
+DTEND:20261112T100000Z
+END:VEVENT
+BEGIN:VEVENT
+SUMMARY:Fire
+DTSTART;VALUE=DATE:20261120
+RRULE:FREQ=DAILY;INTERVAL=2;COUNT=3
+END:VEVENT
+END:VCALENDAR
+""".replace("\n", "\r\n")
+
+
+def test_calendar():
+    import datetime as dt
+    h = sb.heatplan_cfg(CFG)
+    words = {"Fire": ["stoken", "haard"]}
+
+    def picks(y, m, d):
+        return sb.heatplan_cal_picks(h, words, ICS, dt.date(y, m, d))
+    assert picks(2026, 11, 10) == {"2026-11-10": "Fire"}                       # a word in the title, today
+    assert picks(2026, 11, 12) == {"2026-11-13": "Fire"}                       # "kostenstokend" is no match; Friday repeats
+    assert picks(2026, 11, 13) == {"2026-11-13": "Fire"}                       # Saturday the 14th is an exception
+    assert picks(2026, 11, 20) == {"2026-11-20": "Fire", "2026-11-21": "Fire"}  # option name; every 2 days and the weekly one
+    assert picks(2026, 11, 23) == {"2026-11-24": "Fire"}                       # 20, 22, 24: three times
+    assert picks(2026, 11, 25) == {}                                            # the count is used up
+    assert picks(2027, 1, 1) == {}                                              # after until
+    assert sb.heatplan_cal_url_ok("https://outlook.office365.com/owa/calendar/x/y/calendar.ics")
+    assert sb.heatplan_cal_url_ok("webcal://example.org/a.ics") and not sb.heatplan_cal_url_ok("http://example.org/a.ics")
+    assert not sb.heatplan_cal_url_ok("file:///etc/passwd")

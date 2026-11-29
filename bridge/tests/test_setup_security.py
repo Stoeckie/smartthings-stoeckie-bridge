@@ -179,3 +179,27 @@ def test_no_plain_setup_from_lan_without_https():
         run(main())
     finally:
         sb.SETUP_ALLOW[:] = old
+
+
+def test_heatplan_calendar_link():
+    async def main():
+        sb.save_config({})
+        c = await _client()
+        o = {"Origin": f"http://127.0.0.1:{c.server.port}"}
+        assert "Heat plan calendar" not in await (await c.get("/setup")).text()
+        r = await c.post("/setup", data={"section": "heatplan_calendar", "url": "https://x.example/a.ics"}, headers=o, allow_redirects=False)
+        assert r.status == 400                                    # no heat plan
+        sb.save_config({"heat_plan": {"device": "Floor", "options": {"Fire": 19}}})
+        r = await c.post("/setup", data={"section": "heatplan_calendar", "url": "http://x.example/a.ics"}, headers=o, allow_redirects=False)
+        assert r.status == 400
+        r = await c.post("/setup", data={"section": "heatplan_calendar", "url": "webcal://x.example/zq9hidden/a.ics"}, headers=o, allow_redirects=False)
+        assert r.status == 302 and sb.load_config()["heat_plan"]["calendar_url"] == "https://x.example/zq9hidden/a.ics"
+        page = await (await c.get("/setup")).text()
+        assert "a link is saved" in page and "zq9hidden" not in page   # the link is never shown
+        r = await c.post("/setup", data={"section": "heatplan_calendar", "url": ""}, headers=o, allow_redirects=False)
+        assert sb.load_config()["heat_plan"]["calendar_url"]        # empty keeps it
+        r = await c.post("/setup", data={"section": "heatplan_calendar", "url": "", "clear": "1"}, headers=o, allow_redirects=False)
+        assert "calendar_url" not in sb.load_config()["heat_plan"]
+        sb.save_config({})
+        await c.close()
+    run(main())
