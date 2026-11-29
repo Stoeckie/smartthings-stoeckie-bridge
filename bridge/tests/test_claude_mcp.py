@@ -79,7 +79,7 @@ def test_oauth_and_filter():
         tok = await connect(c)
         h = {**ANTH, "Authorization": "Bearer " + tok["access_token"]}
         r = await c.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, headers=h)
-        assert r.status == 200 and len((await r.json())["result"]["tools"]) == 16 + len(sb.ADMIN_TOOLS) + 1
+        assert r.status == 200 and len((await r.json())["result"]["tools"]) == 17 + len(sb.ADMIN_TOOLS) + 1
         r = await c.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
                          headers={**EVIL, "Authorization": h["Authorization"]})
         assert r.status == 403
@@ -182,3 +182,16 @@ def test_bridge_tool_reaches_any_tool(monkeypatch):
     assert seen == [("admin", "device_rename", {"device": "x", "room": "Hall"}), ("st", "list_rooms", {})]
     assert call({"tool": "bridge_tool"})["error"]["code"] == -32602
     assert call({"tool": "nope"})["error"]["code"] == -32602
+
+
+def test_series_compact():
+    ev = [{"attribute": "temperature", "capability": "temperatureMeasurement", "epoch": 3600_000 * h + m * 60_000, "value": v}
+          for h, m, v in [(1, 0, 20.0), (1, 30, 21.0), (2, 10, 22.5)]]
+    ev += [{"attribute": "switch", "capability": "switch", "epoch": 3600_000 * 3, "value": "on"},
+           {"attribute": "switch", "capability": "switch", "epoch": 3600_000 * 2, "value": "off"},
+           {"attribute": "temperature", "component": "dewNow", "capability": "temperatureMeasurement", "epoch": 1000, "value": 3}]
+    r = sb.series_compact(ev, 3600)
+    assert r["temperature"] == {"n": 3, "min": 20.0, "max": 22.5, "avg_per_bucket_utc": "01-01 01:00=20.5 01-01 02:00=22.5"}
+    assert r["switch"] == {"n": 2, "changes_utc": ["01-01 02:00=off", "01-01 03:00=on"]}
+    assert "dewNow.temperature" in r
+    assert list(sb.series_compact(ev, 3600, "switch")) == ["switch"]

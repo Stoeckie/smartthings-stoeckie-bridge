@@ -83,7 +83,7 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 
-VERSION = "2026-11-28c"
+VERSION = "2026-11-29a"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -6235,6 +6235,34 @@ GET_MANY_KEYS = ("switch.switch", "switchLevel.level", "temperatureMeasurement.t
                  "relativeHumidityMeasurement.humidity", "mediaPlayback.playbackStatus")
 
 
+def series_compact(events: list[dict], bucket: int, want: str = "") -> dict[str, Any]:
+    """History events (any order) per attribute. Numbers: "MM-DD HH:MM=avg" per bucket (UTC), min and max of the
+    whole period. Other values: the changes, oldest first (at most 300)."""
+    by: dict[str, list[tuple[float, Any]]] = {}
+    for e in events:
+        key = f"{e.get('component') or 'main'}.{e.get('attribute')}" if (e.get("component") or "main") != "main" \
+            else str(e.get("attribute"))
+        if want and want not in key.lower() and want not in str(e.get("capability") or "").lower():
+            continue
+        by.setdefault(key, []).append(((e.get("epoch") or 0) / 1000, e.get("value")))
+    out: dict[str, Any] = {}
+    for key, rows in by.items():
+        rows.sort(key=lambda r: r[0])
+        nums = [(t, v) for t, v in rows if isinstance(v, (int, float)) and not isinstance(v, bool)]
+        if len(nums) == len(rows) and rows:
+            b: dict[int, list[float]] = {}
+            for t, v in nums:
+                b.setdefault(int(t // bucket), []).append(float(v))
+            pts = [time.strftime("%m-%d %H:%M", time.gmtime(k * bucket)) + "=" + f"{sum(v) / len(v):.1f}".rstrip("0").rstrip(".")
+                   for k, v in sorted(b.items())]
+            vals = [v for _, v in nums]
+            out[key] = {"n": len(nums), "min": min(vals), "max": max(vals), "avg_per_bucket_utc": " ".join(pts)}
+        else:
+            ch = [time.strftime("%m-%d %H:%M", time.gmtime(t)) + "=" + str(v)[:40] for t, v in rows]
+            out[key] = {"n": len(rows), "changes_utc": ch[-300:]}
+    return out
+
+
 async def st_tool(name: str, a: dict) -> Any:
     st = ST_CLOUD
     if name == "list_rooms":
@@ -6325,6 +6353,25 @@ async def st_tool(name: str, a: dict) -> Any:
         return {"device": _label(d), "events": [{"time": e.get("time"), "attribute": f"{e.get('capability')}.{e.get('attribute')}",
                                                  "value": e.get("value"), "unit": e.get("unit")}
                                                 for e in ((j or {}).get("items") or [])[:n]]}
+    if name == "device_series":
+        # up to 7 days of one device (what SmartThings keeps), compact: numbers as one value per bucket, other
+        # attributes as the list of changes
+        c = await st.load()
+        d = st_find_device(c, a.get("device", ""))
+        hours = max(1, min(168, int(a.get("hours") or 48)))
+        bucket = max(5, min(1440, int(a.get("bucket") or 60))) * 60
+        want = str(a.get("attribute") or "").lower()
+        since = (time.time() - hours * 3600) * 1000
+        url = f"/history/devices?locationId={c['loc']['locationId']}&deviceId={d['deviceId']}&limit=200"
+        events: list[dict] = []
+        for _ in range(60):
+            j = await st.call("GET", url) or {}
+            items = j.get("items") or []
+            events += [e for e in items if (e.get("epoch") or 0) >= since]
+            url = ((j.get("_links") or {}).get("next") or {}).get("href")
+            if not url or not items or (items[-1].get("epoch") or 0) < since:
+                break
+        return {"device": _label(d), "hours": hours, "events": len(events), "series": series_compact(events, bucket, want)}
     if name in ("list_app_routines", "get_routine", "update_routine", "create_routine"):
         # the routines made in the SmartThings app live on client.smartthings.com (the public /rules only shows
         # rules made through the API by the same client)
@@ -6405,6 +6452,13 @@ CLAUDE_TOOLS = [
      "inputSchema": _OBJ, "annotations": {"readOnlyHint": True}},
     {"name": "set_mode", "description": "Set the location mode by name.",
      "inputSchema": {"type": "object", "properties": {"mode": {"type": "string"}}, "required": ["mode"]}},
+    {"name": "device_series", "description": "Up to 7 days of history of one device, compact: every numeric attribute as "
+     "the average per bucket (bucket in minutes, default 60; times UTC) with min and max, other attributes as the list "
+     "of changes. hours = how far back (default 48, at most 168); attribute = only attributes or capabilities with "
+     "this text in the name (e.g. temperature, setpoint, switch).",
+     "inputSchema": {"type": "object", "properties": {"device": {"type": "string"}, "hours": {"type": "number"},
+                     "bucket": {"type": "number"}, "attribute": {"type": "string"}}, "required": ["device"]},
+     "annotations": {"readOnlyHint": True}},
     {"name": "device_history", "description": "Recent events of one device, newest first (default 20, at most 100).",
      "inputSchema": {"type": "object", "properties": {"device": {"type": "string"}, "limit": {"type": "number"}},
                      "required": ["device"]}, "annotations": {"readOnlyHint": True}},
