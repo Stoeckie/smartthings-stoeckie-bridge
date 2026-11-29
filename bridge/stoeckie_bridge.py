@@ -84,7 +84,7 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 
-VERSION = "2026-11-29m"
+VERSION = "2026-11-29n"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -7801,17 +7801,20 @@ def heatplan_card(status: str = "") -> str:
                 '<form method="post"><input type="hidden" name="section" value="heatplan_calendar">'
                 '<input type="hidden" name="kind" value="ics">'
                 '<label>Link' + (" (empty keeps the saved one)" if kind == "ics" else "") + '</label>'
-                '<input name="url" type="password" autocomplete="off" placeholder="https://.../calendar.ics">'
+                '<input name="url" type="password" autocomplete="off" data-bwignore="true" placeholder="https://.../calendar.ics">'
                 '<label>User name (optional)</label><input name="username" autocomplete="off">'
                 '<label>Password (optional)</label><input name="password" type="password" autocomplete="off">'
                 '<button type="submit">Save link</button></form>', active=kind == "ics")
     etes = step("Calendar: EteSync" + ete, '<p class="hint">Only the session is kept, not the password.</p>'
                 '<form method="post"><input type="hidden" name="section" value="heatplan_calendar">'
                 '<input type="hidden" name="kind" value="etesync">'
-                '<label>Server (empty for etebase.com)</label><input name="server" placeholder="https://etesync.example.org">'
-                '<label>User name</label><input name="username" autocomplete="off" required>'
-                '<label>Password</label><input name="password" type="password" autocomplete="off" required>'
-                '<label>Calendar name (empty for all)</label><input name="name">'
+                '<label>Server (empty for etebase.com)</label>'
+                '<input name="server" type="url" autocomplete="off" data-bwignore="true" placeholder="https://etesync.example.org">'
+                '<label for="ete_user">User name</label>'
+                '<input id="ete_user" name="username" type="text" autocomplete="username" autocapitalize="none" required>'
+                '<label for="ete_pw">Password</label>'
+                '<input id="ete_pw" name="password" type="password" autocomplete="current-password" required>'
+                '<label>Calendar name (empty for all)</label><input name="name" autocomplete="off">'
                 '<button type="submit">Log in</button></form>', active=kind == "etesync")
     def hm(m: int) -> str:
         return f"{m // 60:02d}:{m % 60:02d}"
