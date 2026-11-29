@@ -195,3 +195,22 @@ def test_series_compact():
     assert r["switch"] == {"n": 2, "changes_utc": ["01-01 02:00=off", "01-01 03:00=on"]}
     assert "dewNow.temperature" in r
     assert list(sb.series_compact(ev, 3600, "switch")) == ["switch"]
+
+
+def test_connector_icon():
+    """A house as the connector's icon: in serverInfo and as /favicon.*, also for a caller that is not Claude."""
+    import asyncio
+    from aiohttp.test_utils import TestClient, TestServer
+    r = asyncio.run(sb.claude_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))
+    info = r["result"]["serverInfo"]
+    assert info["title"] == "Thuis" and info["icons"][0]["src"].startswith("data:image/png;base64,iVBOR")
+    assert sb.ICON_PNG[:8] == b"\x89PNG\r\n\x1a\n" and sb.ICON_ICO[:4] == b"\x00\x00\x01\x00" and b"<svg" in sb.ICON_SVG
+
+    async def main():
+        c = TestClient(TestServer(sb.make_claude_app()))
+        await c.start_server()
+        for path, ctype in (("/favicon.ico", "image/x-icon"), ("/favicon.svg", "image/svg+xml"), ("/apple-touch-icon.png", "image/png")):
+            r = await c.get(path)
+            assert r.status == 200 and r.content_type == ctype
+        await c.close()
+    asyncio.run(main())
