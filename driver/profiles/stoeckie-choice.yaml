@@ -1,0 +1,10 @@
+name: stoeckie-choice
+components:
+  - id: main
+    capabilities:
+      - id: mode
+        version: 1
+      - id: refresh
+        version: 1
+    categories:
+      - name: RemoteController

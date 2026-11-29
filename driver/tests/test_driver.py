@@ -994,3 +994,31 @@ def test_get_field_result_is_wrapped_before_type():
     from pathlib import Path
     src = (Path(__file__).resolve().parent.parent / "src" / "init.lua").read_text(encoding="utf-8")
     assert not re.findall(r"type\(\w+:get_field\([^()]*\)\)", src)
+
+
+def test_choice_flow(bridge):
+    lua = lua53.LuaRuntime(unpack_returned_tuples=True)
+    lua.execute(f'package.path = "{SRC}/?.lua;{HERE}/?.lua;" .. package.path')
+    lua.globals().py_http = py_http
+    lua.execute(HARNESS)
+    lua.execute(f'dofile("{SRC}/init.lua")')
+    lua.execute("math.randomseed(%d)" % random.randrange(1 << 30))
+    lua.execute(f'''
+      PARENT = NEW_DEVICE({{ id = "p1", label = "Bridge", device_network_id = "stbridge-test1",
+                            preferences = {{ ipAddress = "127.0.0.1", port = "{bridge}" }} }})
+      DRIVER.lifecycle_handlers.init(DRIVER_OBJ, PARENT)
+      DRIVER.capability_handlers.refresh.refresh(DRIVER_OBJ, PARENT)
+      DRIVER.capability_handlers.refresh.refresh(DRIVER_OBJ, PARENT)
+      for _, d in ipairs(DEVICES) do if d.parent_assigned_child_key == "demo-choice" then CH = d end end
+    ''')
+    ch = lua.eval("CH")
+    assert ch is not None and ch.profile_name == "stoeckie-choice"
+    paths = [ch.events[i].path for i in range(1, len(ch.events) + 1)]
+    assert "cap.mode.mode" in paths and "cap.mode.supportedModes" in paths
+
+    def state():
+        with urllib.request.urlopen(signed_get(f"http://127.0.0.1:{bridge}/stbridge/devices")) as r:
+            devs = json.loads(r.read())["devices"]
+        return next(d for d in devs if d["id"] == "demo-choice")["state"]
+    lua.execute('DRIVER.capability_handlers.mode.setMode(DRIVER_OBJ, CH, {component = "main", args = {mode = "Fire"}})')
+    assert state()["mode"] == "Fire"

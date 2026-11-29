@@ -20,6 +20,7 @@
 --   tuya_thermostat (Tuya, local)     -> switch, heating setpoint, room temperature, thermostatMode, heating/idle;
 --                                        components floor (floor temperature) and childLock (switch)
 --   tuya_heater (Tuya, local)         -> switch, room temperature, heating setpoint (profile -t, when it has one)
+--   choice (a list to pick from, e.g. the heat plan) -> mode (setMode)
 --   net_switch (UniFi firewall policy) -> switch (on = policy in its other state, e.g. a block paused; the bridge
 --                                        puts it back after the minutes set on its setup page)
 local Driver = require "st.driver"
@@ -91,7 +92,7 @@ local cosock = require "cosock"
 local api = require "bridge_api"
 local sha = require "sha512"
 
-local BUILD = "2026-11-20h"
+local BUILD = "2026-11-29a"
 local FAST_POLL_SECS = 2
 local FAST_POLL_FOR = 40
 local SCAN_CONCURRENCY = 16
@@ -136,10 +137,10 @@ local PROFILE = { dryer = "stoeckie-dryer", window = "stoeckie-window", sensor =
                   rainradar = "stoeckie-rainradar-v3", dishwasher = "stoeckie-dishwasher-v3", oven = "stoeckie-oven-v3",
                   washer = "stoeckie-washer-v4", tv = "stoeckie-tv",
                   tuya_thermostat = "stoeckie-tuya-thermostat", tuya_heater = "stoeckie-tuya-heater",
-                  echo = "stoeckie-echo", net_switch = "stoeckie-net-switch" }
+                  echo = "stoeckie-echo", net_switch = "stoeckie-net-switch", choice = "stoeckie-choice" }
 local MANUFACTURER = { dryer = "AEG", aircon = "Fujitsu", car = "Skoda", dishwasher = "Home Connect", oven = "Home Connect",
                        washer = "Samsung", tv = "Samsung", tuya_thermostat = "Tuya", tuya_heater = "Tuya", echo = "Amazon",
-                       net_switch = "Ubiquiti" }
+                       net_switch = "Ubiquiti", choice = "Stoeckie" }
 
 -- bridge value <-> SmartThings value
 local AC_MODE_TO_ST = { auto = "auto", cool = "cool", dry = "dry", fan = "fanOnly", heat = "heat", minheat = "minHeat" }
@@ -709,6 +710,15 @@ local function emit_net_switch(dev, s)
   end
 end
 
+-- choice (a list to pick from, e.g. the heat plan): mode = the pick, modes = what can be picked
+local function emit_choice(dev, s)
+  if type(s.modes) == "table" and #s.modes > 0 then
+    emit_list(dev, "choiceModes", s.modes, capabilities.mode.supportedModes)
+    emit_list(dev, "choiceArgs", s.modes, capabilities.mode.supportedArguments)
+  end
+  if s.mode then try_emit(dev, function() return capabilities.mode.mode(tostring(s.mode)) end) end
+end
+
 local function emit_rain(dev, s)
   if s.raining ~= nil then
     try_emit(dev, function() return s.raining and capabilities.rainSensor.rain.detected() or capabilities.rainSensor.rain.undetected() end)
@@ -961,7 +971,7 @@ local EMIT = { dryer = emit_dryer, window = emit_window, sensor = emit_sensor, a
                velux_lock = emit_velux_lock, rain = emit_rain,
                rainradar = emit_rainradar, dishwasher = emit_dishwasher, oven = emit_oven, washer = emit_washer,
   tv = emit_tv, tuya_thermostat = emit_tuya_thermostat, tuya_heater = emit_tuya_heater, echo = emit_echo,
-  net_switch = emit_net_switch }
+  net_switch = emit_net_switch, choice = emit_choice }
 
 -- polling -------------------------------------------------------------------------
 
@@ -999,6 +1009,7 @@ local function child_profile(key, device)
   if key:match("^aeg%-") or key == "demo-dryer" then return PROFILE.dryer end
   if key:match("^echo%-") or key == "demo-echo" then return PROFILE.echo end
   if key:match("^unifi%-") or key == "demo-netswitch" then return PROFILE.net_switch end
+  if key:match("^choice%-") or key == "demo-choice" then return PROFILE.choice end
   if key:match("^samsung%-") or key == "demo-washer" then return PROFILE.washer end
   -- -v2: program list, start button, oven temperature and cooking time; -v3: same, a profile switch makes app 1.8.54
   -- load the device again (its tile did not open; the dryer opened again after a profile switch, 2026-11-20);
@@ -1967,6 +1978,9 @@ local driver = Driver("stoeckie-bridge-local", {
     },
     [oscillation.ID] = {
       [oscillation.commands.setFanOscillationMode.NAME] = handle_oscillation,
+    },
+    [capabilities.mode.ID] = {
+      [capabilities.mode.commands.setMode.NAME] = function(driver, device, cmd) send(driver, device, "mode", cmd.args.mode) end,
     },
     [heatSetpoint.ID] = {
       [heatSetpoint.commands.setHeatingSetpoint.NAME] = tuya_setpoint,

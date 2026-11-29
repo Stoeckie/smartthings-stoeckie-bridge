@@ -36,6 +36,7 @@ LAN API (default port 8787, LAN only; after pairing only requests signed with th
                | swing (off vertical horizontal both) | vdir n | hdir n | refresh | settings {poll_seconds}
       car:     on | off (charging) | climate_on | climate_off | limit (percent) | refresh
       velux_lock: lock | unlock | refresh | settings {poll_seconds}
+      choice (a pick list, e.g. the heat plan): mode <option> | refresh
       net_switch (UniFi firewall policy): on | off | refresh (on = policy in its other state, back after X min)
       rain:    refresh (VELUX gateway rain sensor)
       dishwasher / oven (Home Connect): on | off | stop | pause | resume (oven) | refresh
@@ -83,7 +84,7 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 
-VERSION = "2026-11-29c"
+VERSION = "2026-11-29d"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -5831,6 +5832,14 @@ async def demo_devices() -> None:
         REG.upsert("demo-netswitch", "net_switch", "Demo UniFi switch", netsw, True, demo_netswitch)
 
     await demo_netswitch("refresh", None)
+    choice = {"mode": "No choice", "modes": ["No choice", "Away", "Home", "Fire"]}
+
+    async def demo_choice(cmd, value):
+        if cmd == "mode" and value in choice["modes"]:
+            choice["mode"] = value
+        REG.upsert("demo-choice", "choice", "Demo heat plan", choice, True, demo_choice)
+
+    await demo_choice("refresh", None)
     rain = rain_summary([0.0] * 4 + [0.5, 1.2, 0.8] + [0.0] * 17)
     rain.update(dewPointNow=7.4, dewPointMax=11.2, humidHours=48)
     REG.upsert("demo-rainradar", "rainradar", "Demo rain radar", rain, True, dry)
@@ -7282,6 +7291,150 @@ async def admin_st_get(a: dict[str, Any]) -> Any:
 
 
 
+# ---------------------------------------------------------------- heat plan (config "heat_plan")
+# A pick list in the SmartThings app for one thermostat, e.g. no choice / away / home / fire tonight. An option can
+# carry a setpoint; it holds between "from" and "until" (local time, may pass midnight). At "until" the thermostat
+# gets its own setpoint back and the pick returns to the first option. A setpoint somebody changed by hand in the
+# meantime is left alone.
+#   "heat_plan": {"name": "Evening living room", "device": "Floor Heating Living", "from": "13:00", "until": "00:00",
+#                 "none": "No choice", "options": {"Away": 18, "Home": null, "Fire": 18.5}}
+HEATPLAN_FILE = DATA / "heat-plan.json"
+HEATPLAN_ID = "choice-heatplan"
+HEATPLAN_LOCK = asyncio.Lock()
+
+
+def heatplan_cfg(cfg: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    h = (cfg if cfg is not None else load_config()).get("heat_plan")
+    if not isinstance(h, dict) or not h.get("device") or not isinstance(h.get("options"), dict) or not h["options"]:
+        return None
+    opts: dict[str, float | None] = {}
+    for k, v in h["options"].items():
+        try:
+            opts[str(k)[:40]] = None if v is None else max(5.0, min(30.0, float(v)))
+        except (TypeError, ValueError):
+            opts[str(k)[:40]] = None
+
+    def hm(v: Any, d: int) -> int:
+        m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*", str(v or ""))
+        return (int(m.group(1)) % 24) * 60 + int(m.group(2)) % 60 if m else d
+    return {"name": str(h.get("name") or "Heat plan")[:60], "device": str(h["device"]), "none": str(h.get("none") or "-")[:40],
+            "options": opts, "from": hm(h.get("from"), 13 * 60), "until": hm(h.get("until"), 0)}
+
+
+def heatplan_window(t: float, frm: int, until: int) -> tuple[float, float]:
+    """(start, end) of the window that holds t, or else of the next one. Minutes of the day, local time."""
+    lt = time.localtime(t)
+    for day in (-1, 0, 1):
+        start = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday + day, frm // 60, frm % 60, 0, 0, 0, -1))
+        dur = ((until - frm) % 1440) or 1440
+        end = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday + day, frm // 60, frm % 60 + dur, 0, 0, 0, -1))
+        if end > t:
+            return start, end
+    raise RuntimeError("no window")
+
+
+def heatplan_state() -> dict[str, Any]:
+    try:
+        s = json.loads(HEATPLAN_FILE.read_text(encoding="utf-8"))
+        return s if isinstance(s, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def heatplan_save(s: dict[str, Any]) -> None:
+    tmp = HEATPLAN_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(s), encoding="utf-8")
+    tmp.replace(HEATPLAN_FILE)
+
+
+def heatplan_step(h: dict[str, Any], s: dict[str, Any], now: float, current: float | None) -> tuple[dict[str, Any], float | None]:
+    """One decision: (new state, setpoint to send or None). current = the setpoint of the thermostat now."""
+    s = dict(s)
+    pick = s.get("pick")
+    if pick not in h["options"]:
+        pick = None
+    if pick and now >= float(s.get("ends") or 0):
+        pick = None                                          # the window it was picked for is over
+    want = h["options"].get(pick) if pick else None
+    if want is not None and not (float(s.get("starts") or 0) <= now):
+        want = None                                          # picked ahead: nothing until "from"
+    send = None
+    applied = s.get("applied")
+    if want is not None:
+        if applied is None:
+            if current is None:
+                return {**s, "pick": pick}, None             # setpoint unknown: try again next round
+            s["base"] = current
+        if applied != want:
+            send, s["applied"] = want, want
+    elif applied is not None:
+        if current is not None and abs(current - float(applied)) < 0.05 and s.get("base") is not None:
+            send = float(s["base"])                          # still ours: give the own setpoint back
+        s["applied"] = s["base"] = None
+    s["pick"] = pick
+    if not pick:
+        s.pop("starts", None)
+        s.pop("ends", None)
+    return s, send
+
+
+async def heatplan_run(pick: str | None = None) -> None:
+    """Apply the plan now; pick = a new choice from the app (the first option or an unknown one clears it)."""
+    h = heatplan_cfg()
+    if not h:
+        return
+    async with HEATPLAN_LOCK:
+        s = heatplan_state()
+        now = time.time()
+        if pick is not None:
+            if pick in h["options"]:
+                s["pick"] = pick
+                s["starts"], s["ends"] = heatplan_window(now, h["from"], h["until"])
+                log.info("[heatplan] %s picked", pick)
+            else:
+                s["pick"] = None
+        current = None
+        dev_id = None
+        if STCloud.configured() and (s.get("pick") or s.get("applied") is not None):
+            c = await ST_CLOUD.load()
+            dev_id = st_find_device(c, h["device"])["deviceId"]
+            j = await ST_CLOUD.call("GET", f"/devices/{dev_id}/components/main/capabilities/thermostatHeatingSetpoint/status")
+            v = ((j or {}).get("heatingSetpoint") or {}).get("value")
+            current = float(v) if isinstance(v, (int, float)) else None
+        new, send = heatplan_step(h, s, now, current)
+        if send is not None and dev_id:
+            await ST_CLOUD.call("POST", f"/devices/{dev_id}/commands", {"commands": [{
+                "component": "main", "capability": "thermostatHeatingSetpoint", "command": "setHeatingSetpoint",
+                "arguments": [send]}]})
+            log.info("[heatplan] %s: setpoint %s (%s)", h["device"], send, new.get("pick") or "own setpoint back")
+        if new != heatplan_state():
+            heatplan_save(new)
+        heatplan_publish(h, new)
+
+
+def heatplan_publish(h: dict[str, Any], s: dict[str, Any]) -> None:
+    async def command(cmd: str, value: Any = None) -> None:
+        if cmd == "mode":
+            await heatplan_run(str(value))
+        else:
+            await heatplan_run()
+    REG.upsert(HEATPLAN_ID, "choice", h["name"], {"mode": s.get("pick") or h["none"], "modes": [h["none"], *h["options"]],
+                                                    "applied": s.get("applied")}, True, command)
+
+
+async def heatplan_loop() -> None:
+    await asyncio.sleep(20)
+    while True:
+        try:
+            await heatplan_run()
+        except Exception as ex:  # noqa: BLE001
+            log.warning("[heatplan] %s", str(ex)[:200])
+            h = heatplan_cfg()
+            if h:
+                heatplan_publish(h, heatplan_state())
+        await asyncio.sleep(60)
+
+
 # ---------------------------------------------------------------- local history (claude.history)
 # Every event SmartThings has of the home, kept in a SQLite file next to config.json: SmartThings itself keeps 7 days.
 # Raw events, nothing is averaged away; when the file passes its size limit the oldest events go first.
@@ -8404,6 +8557,7 @@ async def claude_start() -> None:
     asyncio.create_task(keep_st_login())
     asyncio.create_task(new_devices_loop())
     asyncio.create_task(history_loop())
+    asyncio.create_task(heatplan_loop())
 
 
 
