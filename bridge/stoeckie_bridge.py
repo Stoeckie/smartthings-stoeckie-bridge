@@ -84,7 +84,7 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 
-VERSION = "2026-11-29p"
+VERSION = "2026-11-29q"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -4785,9 +4785,10 @@ Open-Meteo everywhere else. Also available on the Buienradar device in SmartThin
 <p>On <b>developer.electrolux.one</b> (sign in with your AEG / Electrolux account) create an API key and generate
 an access token and a refresh token.</p>
 <form method="post"><input type="hidden" name="section" value="aeg">
-<label>API key</label><input name="api_key" autocomplete="off" required>
-<label>Access token</label><textarea name="access_token" required></textarea>
-<label>Refresh token</label><textarea name="refresh_token" required></textarea>
+<label for="aeg_api_key">API key</label><input id="aeg_api_key" name="api_key" type="password" autocomplete="current-password" required>
+<label for="access_token">Access token</label><textarea id="access_token" name="access_token" autocomplete="off" required></textarea>
+<label for="refresh_token">Refresh token</label><textarea id="refresh_token" name="refresh_token" autocomplete="off" required></textarea>
+<p class="hint">Password manager: the API key is the password; for the two tokens make custom fields named access_token and refresh_token.</p>
 <button type="submit">Save AEG and connect</button></form>
 <p class="top"><a href="#top">Back to the overview</a></p></div>
 <div class="card"><h3 id="homeconnect">Home Connect dishwasher and oven (local, optional)</h3>
@@ -4860,8 +4861,8 @@ application, no access from the cloud. {unifi_saved}</p>
 <p>In the MyŠkoda app (8.16 or newer) create an API key: <b>Settings, Smart Home, API keys</b>, and choose your car.
 The VIN (17 characters) is shown in the app with the car and on the registration document.</p>
 <form method="post"><input type="hidden" name="section" value="skoda">
-<label>API key</label><input name="api_key" autocomplete="off" required>
-<label>VIN</label><input name="vin" maxlength="17" minlength="17" required>
+<label for="skoda_vin">VIN</label><input id="skoda_vin" name="vin" type="text" autocomplete="username" autocapitalize="characters" maxlength="17" minlength="17" required>
+<label for="skoda_api_key">API key</label><input id="skoda_api_key" name="api_key" type="password" autocomplete="current-password" required>
 <button type="submit">Save Škoda and connect</button></form>
 <form method="post"><input type="hidden" name="section" value="skoda_settings">
 <label>Update the car every (minutes, at least 5; Škoda allows 20 requests per hour)</label>
