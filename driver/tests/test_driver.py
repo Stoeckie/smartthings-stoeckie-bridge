@@ -55,7 +55,7 @@ for _, id in ipairs({ "windowShade", "windowShadeLevel", "refresh", "dryerOperat
                       "ovenSetpoint", "temperatureMeasurement", "remoteControlStatus",
                       "thermostatHeatingSetpoint", "thermostatMode", "thermostatOperatingState", "speechSynthesis",
                       "silvervalley08660.alexaVoice", "silvervalley08660.alexaControl", "mediaPlayback",
-                      "mediaTrackControl" }) do caps[id].ID = id end
+                      "mediaTrackControl", "mode" }) do caps[id].ID = id end
 package.loaded["st.capabilities"] = caps
 package.loaded["st.driver"] = function(name, tmpl) DRIVER = tmpl; return { run = function() end } end
 package.loaded["log"] = { info = function(m) print("I " .. m) end, warn = function(m) print("W " .. m) end,
