@@ -84,7 +84,7 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 
-VERSION = "2026-11-29n"
+VERSION = "2026-11-29o"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -4714,8 +4714,8 @@ newer).</p>
 {st_fglair}
 <p>Email and password of the FGLair app.</p>
 <form method="post"><input type="hidden" name="section" value="fglair">
-<label>Email</label><input name="username" type="email" autocomplete="off" required>
-<label>Password</label><input name="password" type="password" autocomplete="off" required>
+<label>Email</label><input name="username" type="email" autocomplete="username" autocapitalize="none" required>
+<label>Password</label><input name="password" type="password" autocomplete="current-password" required>
 <label>Region</label><select name="region"><option value="eu">Europe</option><option value="default">Other (Americas, Asia)</option>
 <option value="cn">China</option></select>
 <button type="submit">Save FGLair and connect</button></form>
@@ -4735,7 +4735,7 @@ local. Keys stay in config.json and are never shown here.</p>
 <p>{tuya_saved}</p>
 <form method="post"><input type="hidden" name="section" value="tuya">
 <label>Access ID</label><input name="api_key" autocomplete="off" required>
-<label>Access Secret</label><input name="api_secret" type="password" autocomplete="off" required>
+<label>Access Secret</label><input name="api_secret" type="password" autocomplete="off" data-bwignore="true" required>
 <label>Region (data center)</label><select name="region"><option value="eu"{tuya_r_eu}>Europe</option>
 <option value="us"{tuya_r_us}>Americas</option><option value="cn"{tuya_r_cn}>China</option>
 <option value="in"{tuya_r_in}>India</option></select>
@@ -4749,8 +4749,8 @@ local. Keys stay in config.json and are never shown here.</p>
 <p>To lock and unlock (departure mode: all windows and blinds blocked) from SmartThings.
 The windows themselves keep running locally over HomeKit. Email and password of the VELUX ACTIVE app.</p>
 <form method="post"><input type="hidden" name="section" value="velux">
-<label>Email</label><input name="username" type="email" autocomplete="off" required>
-<label>Password</label><input name="password" type="password" autocomplete="off" required>
+<label>Email</label><input name="username" type="email" autocomplete="username" autocapitalize="none" required>
+<label>Password</label><input name="password" type="password" autocomplete="current-password" required>
 <button type="submit">Save VELUX and connect</button></form>
 <p>Unlocking must be signed with a key from the gateway. Once: enter the IP of the VELUX gateway,
 click Pair gateway, wait until the light on the gateway blinks and then press the button on the gateway within 3 minutes.</p>
@@ -4803,8 +4803,8 @@ an access token and a refresh token.</p>
 <p>Email and password of the iRobot app. The bridge only reads the names and rooms of your favorites,
 twice a day, for the Roomba driver on the hub. The robot itself is controlled locally.</p>
 <form method="post"><input type="hidden" name="section" value="irobot">
-<label>Email</label><input name="username" type="email" autocomplete="off" required>
-<label>Password</label><input name="password" type="password" autocomplete="off" required>
+<label>Email</label><input name="username" type="email" autocomplete="username" autocapitalize="none" required>
+<label>Password</label><input name="password" type="password" autocomplete="current-password" required>
 <label>Country (2 letters)</label><input name="country" value="NL" maxlength="2" required>
 <button type="submit">Save iRobot and connect</button></form>
 <p class="top"><a href="#top">Back to the overview</a></p></div>
@@ -4817,8 +4817,8 @@ in Home Assistant, and it can stop working when Amazon changes it. Afterwards on
 <p><b>The login has two steps.</b></p>
 <div class="step{echo_s1}"><details{echo_s1_open}><summary><b>Step 1 of 2: your Amazon account</b></summary>
 <form method="post"><input type="hidden" name="section" value="echo">
-<label>Amazon email</label><input name="email" type="email" autocomplete="off" required>
-<label>Password (optional: leave empty to type it at Amazon in step 2; not kept)</label><input name="password" type="password" autocomplete="off">
+<label>Amazon email</label><input name="email" type="email" autocomplete="username" autocapitalize="none" required>
+<label>Password (optional: leave empty to type it at Amazon in step 2; not kept)</label><input name="password" type="password" autocomplete="current-password">
 <label>Authenticator app key (recommended)</label><input name="otp_secret" autocomplete="off">
 <p class="hint">You need Amazon 2-step verification with a code: a passkey does not work through the bridge (it only
 works on amazon.com itself). Best is an authenticator app: add one at Amazon (Login &amp; security, 2-Step
@@ -4841,7 +4841,7 @@ description short). The key has the rights of the user who makes it: use a local
 application, no access from the cloud. {unifi_saved}</p>
 <form method="post"><input type="hidden" name="section" value="unifi">
 <label>Console address (IP)</label><input name="host" value="{unifi_host}" placeholder="192.168.1.1" required>
-<label>API key</label><input name="api_key" type="password" autocomplete="off" required>
+<label>API key</label><input name="api_key" type="password" autocomplete="off" data-bwignore="true" required>
 <label>Site (empty = default)</label><input name="site" value="{unifi_site}">
 <button type="submit">Save UniFi and connect</button></form>
 {unifi_switches}
@@ -7802,14 +7802,14 @@ def heatplan_card(status: str = "") -> str:
                 '<input type="hidden" name="kind" value="ics">'
                 '<label>Link' + (" (empty keeps the saved one)" if kind == "ics" else "") + '</label>'
                 '<input name="url" type="password" autocomplete="off" data-bwignore="true" placeholder="https://.../calendar.ics">'
-                '<label>User name (optional)</label><input name="username" autocomplete="off">'
-                '<label>Password (optional)</label><input name="password" type="password" autocomplete="off">'
+                '<label>User name (optional)</label><input name="username" type="text" autocomplete="username" autocapitalize="none">'
+                '<label>Password (optional)</label><input name="password" type="password" autocomplete="current-password">'
                 '<button type="submit">Save link</button></form>', active=kind == "ics")
     etes = step("Calendar: EteSync" + ete, '<p class="hint">Only the session is kept, not the password.</p>'
                 '<form method="post"><input type="hidden" name="section" value="heatplan_calendar">'
                 '<input type="hidden" name="kind" value="etesync">'
                 '<label>Server (empty for etebase.com)</label>'
-                '<input name="server" type="url" autocomplete="off" data-bwignore="true" placeholder="https://etesync.example.org">'
+                '<input name="server" type="text" inputmode="url" autocapitalize="none" autocomplete="off" data-bwignore="true" placeholder="https://etesync.example.org">'
                 '<label for="ete_user">User name</label>'
                 '<input id="ete_user" name="username" type="text" autocomplete="username" autocapitalize="none" required>'
                 '<label for="ete_pw">Password</label>'
@@ -8923,7 +8923,7 @@ itself. The certificate is pinned when you save.</p>
 <label>Address</label><input name="host" value="{html.escape(str(pve_cfg(cfg).get('host') or '192.168.2.10'))}">
 <label>Node</label><input name="node" value="{html.escape(str(pve_cfg(cfg).get('node') or 'Stoeck'))}">
 <label>Token ID</label><input name="token_id" value="{html.escape(str(pve_cfg(cfg).get('token_id') or 'claude@pve!connector'))}">
-<label>Secret</label><input type="password" name="secret" autocomplete="off" required
+<label>Secret</label><input type="password" name="secret" autocomplete="off" data-bwignore="true" required
 placeholder="{'saved; paste again to replace' if pve_cfg(cfg).get('secret') else 'the secret Proxmox shows once'}">
 <button type="submit">Save Proxmox token</button></form>
 <form method="post"><input type="hidden" name="act" value="proxmox_off">
