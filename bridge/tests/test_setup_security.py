@@ -240,7 +240,7 @@ def test_every_part_is_in_the_overview():
         cards = set(re.findall(r'<div class="card part" id="([^"]+)"', page))
         tiles = set(re.findall(r'<a class="item[^"]*" href="#([^"]+)"', page))
         assert cards and cards == tiles, (cards - tiles, tiles - cards)
-        assert {"heatplan", "history", "newdevices"} <= cards and "{" not in re.sub(r"<style>.*?</style>", "", page, flags=re.S)
+        assert {"heatplan", "history", "newdevices", "weatherboost"} <= cards and "{" not in re.sub(r"<style>.*?</style>", "", page, flags=re.S)
         o = {"Origin": f"http://127.0.0.1:{c.server.port}"}
         r = await c.post("/setup", data={"section": "history", "enabled": "1", "max_gb": "10"}, headers=o, allow_redirects=False)
         assert r.status == 302 and sb.load_config()["claude"] == {"history": True, "history_max_gb": 10}
@@ -258,6 +258,14 @@ def test_every_part_is_in_the_overview():
         assert [sb.setup_anchor(x) for x in ("fglair_settings", "api_pair", "heatplan_words", "buienradar", "setup_key", "unifi_remove")] == \
             ["#fglair", "#hub", "#heatplan", "#rain", "", "#unifi"]
         assert list(dict.fromkeys(order)) == re.findall(r'<div class="card part" id="([^"]+)"', page)   # the Windows network tile also opens #hub
+        r = await c.post("/setup", data={"section": "weatherboost", "device": "Floor K", "from": "15:00", "until": "10:00",
+                                         "below_0": "0", "add_0": "0,3", "below_1": "-3", "add_1": "0.5"}, headers=o, allow_redirects=False)
+        assert r.status == 302 and r.headers["Location"].endswith("#weatherboost")
+        assert sb.load_config()["weather_boost"]["steps"] == [{"below": 0.0, "add": 0.3}, {"below": -3.0, "add": 0.5}]
+        assert (await c.post("/setup", data={"section": "weatherboost", "device": "Floor K", "from": "15:00", "until": "10:00"},
+                             headers=o, allow_redirects=False)).status == 400
+        r = await c.post("/setup", data={"section": "weatherboost", "off": "1"}, headers=o, allow_redirects=False)
+        assert "weather_boost" not in sb.load_config()
         r = await c.post("/setup", data={"section": "newdevices", "enabled": "1"}, headers=o, allow_redirects=False)
         assert r.status == 302 and sb.load_config()["claude"]["notify_new_devices"] is True
         r = await c.post("/setup", data={"section": "newdevices"}, headers=o, allow_redirects=False)

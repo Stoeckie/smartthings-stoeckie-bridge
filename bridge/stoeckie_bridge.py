@@ -84,7 +84,7 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 
-VERSION = "2026-11-29w"
+VERSION = "2026-11-29x"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -4746,7 +4746,7 @@ local. Keys stay in config.json and are never shown here.</p>
 <form method="post"><input type="hidden" name="section" value="tuya_fetch">
 <button type="submit">Fetch devices again (new device, new key after a reset)</button></form>
 <p class="top"><a href="#top">&#x2039; Back to the overview</a></p></div>
-{heatplan_card}<h2 class="g">Home</h2>
+{heatplan_card}{weatherboost_card}<h2 class="g">Home</h2>
 <div class="card part" id="velux"><h3>VELUX ACTIVE departure mode (optional)</h3>
 {st_velux}
 <p>To lock and unlock (departure mode: all windows and blinds blocked) from SmartThings.
@@ -4886,7 +4886,7 @@ def setup_anchor(section: str) -> str:
     return "#" + part if any(part in ids for _, ids in SETUP_GROUPS) else ""
 
 
-SETUP_GROUPS = [("Connections", ["hub", "winnet", "claude"]), ("Climate", ["fglair", "tuya", "heatplan"]),
+SETUP_GROUPS = [("Connections", ["hub", "winnet", "claude"]), ("Climate", ["fglair", "tuya", "heatplan", "weatherboost"]),
                 ("Home", ["velux", "rain", "history", "newdevices"]),
                 ("Appliances", ["aeg", "homeconnect", "samsung", "irobot"]), ("Voice", ["echo"]),
                 ("Network", ["unifi"]), ("Car", ["skoda"])]
@@ -5207,6 +5207,21 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
             summary = ("error" if src and HEATPLAN_CAL.get("error") else str(st.get("pick") or hp["none"]))
             out.append(("heatplan", hp["name"], summary, lines))
 
+        # Weather boost
+        wb = wb_cfg(cfg)
+        if wb:
+            st_ = wb_state()
+            lines = [f"{wb['device']}: " + ", ".join(f"+{a:g} below {b:g} C" for b, a in wb["steps"])
+                     + f", from {wb['from'] // 60:02d}:{wb['from'] % 60:02d} until {wb['until'] // 60:02d}:{wb['until'] % 60:02d}"]
+            if WB_FORECAST.get("tmin") is not None:
+                lines.append(f"Coldest forecast for the coming window: {WB_FORECAST['tmin']:g} C")
+            if WB_FORECAST.get("error"):
+                lines.append("Forecast failed: " + str(WB_FORECAST["error"]))
+            summary = (f"+{st_['add']:g} now" if st_.get("applied") is not None else "no boost now")
+            out.append(("weatherboost", "Weather boost", summary, lines))
+        else:
+            out.append(("weatherboost", "Weather boost", "off", []))
+
         # Local history
         if claude_cfg(cfg).get("history"):
             try:
@@ -5352,6 +5367,7 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
                 .replace("{rain_radius}", html.escape(str(rb.get("radius_m", int(float(rb.get("radius_km") or 0) * 1000)))))
                 .replace("{rain_thr}", html.escape(str(rb.get("threshold", RAIN_THRESHOLD))))
                 .replace("{heatplan_card}", heatplan_card(blocks.get("heatplan", "")))
+                .replace("{weatherboost_card}", wb_card(blocks.get("weatherboost", "")))
                 .replace("{home_cards}", history_card(blocks.get("history", "")) + newdevices_card(blocks.get("newdevices", "")))
                 .replace("<h3>", '<p class="back"><a href="#top">&#x2039; Overview</a></p><h3>')
                 .replace("{velux_ip}", html.escape(str((load_config().get("velux") or {}).get("gateway_ip", ""))))
@@ -5471,6 +5487,29 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
                 c["history_max_gb"] = 10
             save_config(cfg)
             log.info("[setup] local history %s, limit %s GB", "on" if c["history"] else "off", c["history_max_gb"])
+        elif section == "weatherboost":
+            if form.get("off"):
+                cfg.pop("weather_boost", None)
+            else:
+                dev = str(form.get("device", "")).strip()[:80]
+                frm, until = str(form.get("from", "")).strip()[:5], str(form.get("until", "")).strip()[:5]
+                if not dev or not re.fullmatch(r"\d{1,2}:\d{2}", frm) or not re.fullmatch(r"\d{1,2}:\d{2}", until):
+                    return web.Response(status=400, text="enter the thermostat and both times (hh:mm)")
+                steps = []
+                for i in range(3):
+                    b, a = str(form.get(f"below_{i}", "")).strip().replace(",", "."), str(form.get(f"add_{i}", "")).strip().replace(",", ".")
+                    if not b and not a:
+                        continue
+                    try:
+                        steps.append({"below": max(-30.0, min(15.0, float(b))), "add": max(0.0, min(3.0, float(a)))})
+                    except ValueError:
+                        return web.Response(status=400, text="below and add are numbers (degrees)")
+                if not steps:
+                    return web.Response(status=400, text="enter at least one step (below and add)")
+                cfg["weather_boost"] = {"device": dev, "from": frm, "until": until, "steps": steps}
+            save_config(cfg)
+            WB_FORECAST.update(fetched=0.0)
+            log.info("[setup] weather boost %s", "off" if form.get("off") else "saved")
         elif section == "heatplan_plan":
             hp = heatplan_cfg(cfg)
             if not hp:
@@ -8012,6 +8051,190 @@ async def heatplan_loop() -> None:
         await asyncio.sleep(60)
 
 
+# ---------------------------------------------------------------- weather boost (config "weather_boost")
+# A slow floor cannot catch up after a cold night, so on a night with frost in the forecast the thermostat gets a few
+# tenths more, from the afternoon until the next morning; afterwards its own setpoint comes back. A setpoint changed
+# by hand in the meantime is left alone until the end of that window.
+#   "weather_boost": {"device": "Floor Heating Kitchen", "from": "15:00", "until": "10:00",
+#                     "steps": [{"below": 0, "add": 0.3}, {"below": -3, "add": 0.5}]}
+# The forecast is Open-Meteo for the location of the rain radar (hourly temperature, CC BY 4.0).
+WB_FILE = DATA / "weather-boost.json"
+WB_FORECAST: dict[str, Any] = {"fetched": 0.0, "hours": [], "error": None, "tmin": None}
+WB_LOCK = asyncio.Lock()
+
+
+def wb_cfg(cfg: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    w = (cfg if cfg is not None else load_config()).get("weather_boost")
+    if not isinstance(w, dict) or not w.get("device"):
+        return None
+    steps = []
+    for x in w.get("steps") or []:
+        try:
+            steps.append((float(x["below"]), max(0.0, min(3.0, float(x["add"])))))
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not steps:
+        return None
+
+    def hm(v: Any, d: int) -> int:
+        m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*", str(v or ""))
+        return (int(m.group(1)) % 24) * 60 + int(m.group(2)) % 60 if m else d
+    return {"device": str(w["device"]), "from": hm(w.get("from"), 15 * 60), "until": hm(w.get("until"), 10 * 60),
+            "steps": sorted(steps)}
+
+
+def wb_state() -> dict[str, Any]:
+    try:
+        s = json.loads(WB_FILE.read_text(encoding="utf-8"))
+        return s if isinstance(s, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def wb_save(s: dict[str, Any]) -> None:
+    tmp = WB_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(s), encoding="utf-8")
+    tmp.replace(WB_FILE)
+
+
+def wb_add(steps: list[tuple[float, float]], tmin: float | None) -> float:
+    """The extra degrees for the coldest forecast temperature: the largest add of the steps it is below."""
+    if tmin is None:
+        return 0.0
+    return max([a for b, a in steps if tmin < b] or [0.0])
+
+
+def wb_tmin(hours: list[tuple[float, float]], start: float, end: float) -> float | None:
+    """Coldest forecast temperature for the hours that touch [start, end) (epoch seconds)."""
+    v = [t for at, t in hours if at + 3600 > start and at < end]
+    return min(v) if v else None
+
+
+def wb_step(w: dict[str, Any], s: dict[str, Any], now: float, start: float, end: float, add: float,
+            current: float | None) -> tuple[dict[str, Any], float | None]:
+    """One decision: (new state, setpoint to send or None)."""
+    s = dict(s)
+    if now >= float(s.get("hand") or 0) and s.get("hand"):
+        s.pop("hand", None)
+    applied = s.get("applied")
+    inside = start <= now < end and not s.get("hand")
+    if applied is not None and current is not None and abs(current - float(applied)) >= 0.05:
+        s.update(applied=None, base=None, add=0.0, hand=end)          # changed by hand: leave it until the window ends
+        return s, None
+    if inside and add > 0:
+        if applied is None:
+            if current is None:
+                return s, None
+            s["base"] = current
+        want = round(float(s["base"]) + add, 1)
+        if applied is None or abs(float(applied) - want) >= 0.05:
+            s.update(applied=want, add=add)
+            return s, want
+        return s, None
+    if applied is not None:
+        base = s.get("base")
+        s.update(applied=None, base=None, add=0.0)
+        return s, (float(base) if base is not None else None)
+    return s, None
+
+
+async def wb_forecast() -> None:
+    """Hourly temperature for the coming 36 hours, fetched once an hour."""
+    if time.time() - WB_FORECAST["fetched"] < 3600:
+        return
+    WB_FORECAST["fetched"] = time.time()
+    b = load_config().get("buienradar") or {}
+    try:
+        lat, lon = float(b["lat"]), float(b["lon"])
+    except (KeyError, TypeError, ValueError):
+        WB_FORECAST.update(error="no location: set up the rain radar location first", hours=[])
+        return
+    params = {"latitude": f"{lat:.4f}", "longitude": f"{lon:.4f}", "timezone": "UTC", "hourly": "temperature_2m",
+              "forecast_hours": "36", "past_hours": "12"}
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
+            async with session.get(OPENMETEO_URL, params=params, headers={"User-Agent": f"stoeckie-bridge/{VERSION}"}) as r:
+                if r.status != 200:
+                    raise RuntimeError(f"Open-Meteo HTTP {r.status}")
+                h = (await r.json(content_type=None)).get("hourly") or {}
+        hours = [(dt.datetime.fromisoformat(t).replace(tzinfo=dt.timezone.utc).timestamp(), float(v))
+                 for t, v in zip(h.get("time") or [], h.get("temperature_2m") or []) if v is not None]
+        WB_FORECAST.update(hours=hours, error=None)
+    except Exception as ex:  # noqa: BLE001
+        WB_FORECAST["error"] = str(ex)[:80]
+        log.warning("[weatherboost] forecast: %s", WB_FORECAST["error"])
+
+
+async def wb_run() -> None:
+    w = wb_cfg()
+    if not w:
+        return
+    async with WB_LOCK:
+        now = time.time()
+        start, end = heatplan_window(now, w["from"], w["until"])
+        await wb_forecast()
+        tmin = wb_tmin(WB_FORECAST["hours"], start, end)
+        WB_FORECAST["tmin"] = None if tmin is None else round(tmin, 1)
+        add = wb_add(w["steps"], tmin)
+        s = wb_state()
+        current, dev_id = None, None
+        if STCloud.configured() and ((start <= now < end and add > 0) or s.get("applied") is not None):
+            c = await ST_CLOUD.load()
+            dev_id = st_find_device(c, w["device"])["deviceId"]
+            j = await ST_CLOUD.call("GET", f"/devices/{dev_id}/components/main/capabilities/thermostatHeatingSetpoint/status")
+            v = ((j or {}).get("heatingSetpoint") or {}).get("value")
+            current = float(v) if isinstance(v, (int, float)) else None
+        new, send = wb_step(w, s, now, start, end, add, current)
+        if new.get("hand") and not s.get("hand"):
+            log.info("[weatherboost] %s changed by hand, left alone until %s", w["device"],
+                     time.strftime("%d-%m %H:%M", time.localtime(new["hand"])))
+        if send is not None and dev_id:
+            await ST_CLOUD.call("POST", f"/devices/{dev_id}/commands", {"commands": [{
+                "component": "main", "capability": "thermostatHeatingSetpoint", "command": "setHeatingSetpoint",
+                "arguments": [send]}]})
+            log.info("[weatherboost] %s: setpoint %s (coldest forecast %s C)", w["device"], send, WB_FORECAST["tmin"])
+        if new != s:
+            wb_save(new)
+
+
+async def wb_loop() -> None:
+    await asyncio.sleep(40)
+    while True:
+        try:
+            await asyncio.wait_for(wb_run(), 300)
+        except asyncio.CancelledError:
+            raise
+        except BaseException as ex:  # noqa: BLE001
+            log.warning("[weatherboost] %s: %s", type(ex).__name__, str(ex)[:200])
+        await asyncio.sleep(600)
+
+
+def wb_card(status: str = "") -> str:
+    raw = load_config().get("weather_boost")
+    w = wb_cfg() or {"device": "Floor Heating Kitchen", "from": 15 * 60, "until": 10 * 60, "steps": [(0.0, 0.3), (-3.0, 0.5)]}
+    steps = list(w["steps"]) + [(None, None)] * (3 - len(w["steps"]))
+
+    def hm(m: int) -> str:
+        return f"{m // 60:02d}:{m % 60:02d}"
+    rows = "".join(
+        f'<label>Step {i + 1}: coldest forecast below (C) / add (degrees)</label>'
+        f'<input name="below_{i}" type="number" step="0.5" value="{"" if b is None else f"{b:g}"}" style="width:48%"> '
+        f'<input name="add_{i}" type="number" step="0.1" min="0" max="3" value="{"" if a is None else f"{a:g}"}" style="width:48%">'
+        for i, (b, a) in enumerate(steps[:3]))
+    off = ('<form method="post"><input type="hidden" name="section" value="weatherboost"><input type="hidden" name="off" value="1">'
+           '<button type="submit">Turn off</button></form>') if isinstance(raw, dict) else ""
+    return ('<div class="card part" id="weatherboost"><h3>Weather boost (optional)</h3>' + status +
+            '<p>A slow floor cannot catch up after a cold night. When the forecast for the window below has frost, '
+            'the thermostat gets a few tenths more; afterwards its own setpoint comes back. Changed by hand: left alone '
+            'until the window ends. Forecast: Open-Meteo for the location of the rain radar.</p>'
+            '<form method="post"><input type="hidden" name="section" value="weatherboost">'
+            f'<label>Thermostat (name in SmartThings)</label><input name="device" value="{html.escape(w["device"])}" required>'
+            f'<label>From</label><input name="from" type="time" value="{hm(w["from"])}" required>'
+            f'<label>Until (next morning)</label><input name="until" type="time" value="{hm(w["until"])}" required>'
+            + rows + '<button type="submit">Save weather boost</button></form>' + off +
+            '<p class="top"><a href="#top">&#x2039; Back to the overview</a></p></div>\n')
+
+
 # ---------------------------------------------------------------- local history (claude.history)
 # Every event SmartThings has of the home, kept in a SQLite file next to config.json: SmartThings itself keeps 7 days.
 # Raw events, nothing is averaged away; when the file passes its size limit the oldest events go first.
@@ -9227,7 +9450,7 @@ async def claude_start() -> None:
             await asyncio.sleep(12 * 3600)
 
     for name, coro in (("st login", keep_st_login()), ("new devices", new_devices_loop()), ("history", history_loop()),
-                       ("heat plan", heatplan_loop())):
+                       ("heat plan", heatplan_loop()), ("weather boost", wb_loop())):
         task = asyncio.create_task(coro, name=name)
         BACKGROUND.append(task)                               # the event loop itself only keeps a weak reference
         task.add_done_callback(background_done)
