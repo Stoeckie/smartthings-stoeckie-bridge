@@ -54,18 +54,24 @@ def test_collect_pages_until_known(monkeypatch, tmp_path):
         "https://api/next2": {"items": [ev("d1", "temperature", now - 8 * 86400_000, 1.0)], "_links": {"next": {"href": "https://api/next3"}}},
     }
     calls = []
+    monkeypatch.setattr(sb, "HISTORY_PAGE_WAIT", 0)
+    monkeypatch.setattr(sb, "HISTORY_429_WAIT", 0)
+    busy = [1]
 
     async def load(force=False):
         return {"loc": {"locationId": "L"}, "devices": [{"deviceId": "d1", "label": "Sensor", "roomId": "r"}], "rooms": [{"roomId": "r", "name": "Hall"}]}
 
     async def call(method, url, body=None, retry=True):
+        if url == "https://api/next2" and busy[0]:
+            busy[0] = 0
+            raise RuntimeError("SmartThings GET: HTTP 429 Too Many Requests")
         calls.append(url)
         return pages[url]
     monkeypatch.setattr(sb.ST_CLOUD, "load", load)
     monkeypatch.setattr(sb.ST_CLOUD, "call", call)
     r = asyncio.run(sb.history_collect())
     assert r == {"pages": 2, "seen": 4, "added": 3} and len(calls) == 2      # older than 7 days: not kept, stop there
-    assert sb.HISTORY.stats()["devices"] == 1
+    assert sb.HISTORY.stats()["devices"] == 1 and sb.HISTORY.meta("backfilled")
     calls.clear()
     r = asyncio.run(sb.history_collect())
     assert r["added"] == 0 and len(calls) == 2

@@ -83,7 +83,7 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 
-VERSION = "2026-11-29b"
+VERSION = "2026-11-29c"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -7454,28 +7454,43 @@ def history_open() -> History:
     return HISTORY
 
 
+HISTORY_PAGE_WAIT = 2.0        # SmartThings allows about 50 history requests a minute: stay at 30
+HISTORY_429_WAIT = 65.0
+
+
 async def history_collect(max_pages: int = 3000) -> dict[str, int]:
-    """Read the history of the whole home from SmartThings, newest first, back to what is already stored (first time:
-    the 7 days SmartThings keeps)."""
+    """Read the history of the whole home from SmartThings, newest first, back to what is already stored. Until one
+    run has reached 7 days back (all SmartThings keeps) every run goes that far; duplicates are ignored."""
     h = await asyncio.to_thread(history_open)
     c = await ST_CLOUD.load()
     names = {d["deviceId"]: {"label": _label(d), "room": _room(c, d.get("roomId")), "type": d.get("type")}
              for d in c.get("devices") or [] if d.get("deviceId")}
     newest = await asyncio.to_thread(h.newest)
-    floor = (newest - HISTORY_OVERLAP_MS) if newest else int((time.time() - 7 * 86400) * 1000)
+    filled = await asyncio.to_thread(h.meta, "backfilled")
+    floor = (newest - HISTORY_OVERLAP_MS) if (newest and filled) else int((time.time() - 7 * 86400) * 1000)
     url: str | None = f"/history/devices?locationId={c['loc']['locationId']}&limit=200"
-    pages = added = seen = 0
+    pages = added = seen = busy = 0
+    done = False
     while url and pages < max_pages:
-        j = await ST_CLOUD.call("GET", url) or {}
+        try:
+            j = await ST_CLOUD.call("GET", url) or {}
+        except Exception as ex:  # noqa: BLE001
+            if "429" not in str(ex) or busy >= 20:
+                raise
+            busy += 1
+            await asyncio.sleep(HISTORY_429_WAIT)
+            continue
         items = j.get("items") or []
         pages += 1
         seen += len(items)
         added += await asyncio.to_thread(h.add, [e for e in items if (e.get("epoch") or 0) >= floor], names)
         url = ((j.get("_links") or {}).get("next") or {}).get("href")
-        if not items or min((e.get("epoch") or 0) for e in items) < floor:
+        if not url or not items or min((e.get("epoch") or 0) for e in items) < floor:
+            done = True
             break
-        if pages % 10 == 0:
-            await asyncio.sleep(1)       # a first run reads hundreds of pages: stay far below the rate limit
+        await asyncio.sleep(HISTORY_PAGE_WAIT)
+    if done and not filled:
+        await asyncio.to_thread(h.meta, "backfilled", str(int(time.time())))
     return {"pages": pages, "seen": seen, "added": added}
 
 
