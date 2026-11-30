@@ -1,0 +1,6 @@
+name: "Stoeckie Zigbee Light"
+packageKey: "stoeckie-zigbee-light"
+description: "Dimmable Zigbee bulbs that the stock Zigbee Switch driver only knows as a generic dimmer: shown as a light, so SmartThings offers the fade effect in routines"
+vendorSupportInformation: "https://github.com/Stoeckie"
+permissions:
+  zigbee: {}
