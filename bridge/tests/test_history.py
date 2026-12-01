@@ -17,7 +17,7 @@ def test_row_rules():
     assert sb.History.row(ev("d", "x", 5, True))[6] == "true"
     assert sb.History.row(ev("d", "x", 5, {"a": [1, 2]}))[6] == '{"a":[1,2]}'
     assert sb.History.row(ev("d", "lockCodes", 5, '{"1":"Anna"}', "lockCodes"))[6] == "(hidden)"
-    assert sb.History.row(ev("d", "text", 5, "play music", "silvervalley08660.alexaVoice")) is None
+    assert sb.History.row(ev("d", "text", 5, "play music", "silvervalley08660.alexaVoice"))[6] == "play music"   # kept 7 days
     assert sb.History.row(ev("", "x", 5, 1)) is None and sb.History.row(ev("d", "x", None, 1)) is None
     assert len(sb.History.row(ev("d", "x", 5, "y" * 900))[6]) == 500
 

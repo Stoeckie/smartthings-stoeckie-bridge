@@ -83,8 +83,9 @@ from typing import Any
 
 import aiohttp
 from aiohttp import web
+from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-11-29x"
+VERSION = "2026-12-01a"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -6587,6 +6588,8 @@ async def st_tool(name: str, a: dict) -> Any:
             return {"history": "off (claude.history in config.json)"}
         return {"history": "on", "max_gb": round(history_max_bytes() / 1024 ** 3, 2),
                 **await asyncio.to_thread(history_open().stats)}
+    if name == "alexa_requests":
+        return await alexa_requests_tool(a)
     if name in ("list_app_routines", "get_routine", "update_routine", "create_routine"):
         # the routines made in the SmartThings app live on client.smartthings.com (the public /rules only shows
         # rules made through the API by the same client)
@@ -6675,8 +6678,17 @@ CLAUDE_TOOLS = [
                      "bucket": {"type": "number"}, "attribute": {"type": "string"}}, "required": ["device"]},
      "annotations": {"readOnlyHint": True}},
     {"name": "history_status", "description": "The local history store: on or off, number of events and devices, "
-     "oldest and newest event, size, and the busiest attributes of the last 24 hours.",
+     "oldest and newest event, size, the busiest attributes of the last 24 hours, the number of Echo requests (Alexa "
+     "skill, oldest and newest) and the number of Echo voice events kept (7 days).",
      "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": True}},
+    {"name": "alexa_requests", "description": "Requests to the private Alexa skill (shopping lists), as kept in the "
+     "local history (without limit): newest first, time in UTC and Europe/Amsterdam, intent, item and list (what was "
+     "heard, the match code and the matched value), what Alexa said, pending question, error. hours = how far back "
+     "(default 72; 0 or 'all' = everything); text = only requests with this text in the item, list, what was said or "
+     "the intent; limit default 100, at most 1000.",
+     "inputSchema": {"type": "object", "properties": {"hours": {"type": ["number", "string"]}, "text": {"type": "string"},
+                                                      "limit": {"type": "number"}}},
+     "annotations": {"readOnlyHint": True}},
     {"name": "device_history", "description": "Recent events of one device, newest first (default 20, at most 100).",
      "inputSchema": {"type": "object", "properties": {"device": {"type": "string"}, "limit": {"type": "number"}},
                      "required": ["device"]}, "annotations": {"readOnlyHint": True}},
@@ -7864,7 +7876,8 @@ def history_card(status: str = "") -> str:
     return ('<div class="card part" id="history"><h3>Local history (optional)</h3>' + status +
             '<p>Every event SmartThings has of your devices (temperature, locks, lights, buttons, motion, ...), kept in '
             'history.db next to config.json. SmartThings itself keeps 7 days. Needs the SmartThings login of the Claude '
-            'part. Over the size limit the oldest events go first. What was said to an Echo is never stored.</p>'
+            'part. Over the size limit the oldest events go first. What was said to an Echo is kept 7 days. The requests '
+            'of the private Alexa skill (if there is one) are kept without limit.</p>'
             '<form method="post"><input type="hidden" name="section" value="history">'
             f'<label><input type="checkbox" name="enabled" value="1" style="width:auto"{" checked" if c.get("history") else ""}> '
             'Keep the history</label>'
@@ -8238,10 +8251,13 @@ def wb_card(status: str = "") -> str:
 # ---------------------------------------------------------------- local history (claude.history)
 # Every event SmartThings has of the home, kept in a SQLite file next to config.json: SmartThings itself keeps 7 days.
 # Raw events, nothing is averaged away; when the file passes its size limit the oldest events go first.
+# Also in the file: the requests of the private Alexa skill (table alexa_requests, kept without limit, never removed
+# by the size limit) and what was said to an Echo (alexaVoice events, kept 7 days).
 HISTORY_FILE = DATA / "history.db"
 HISTORY_EVERY = 300
 HISTORY_OVERLAP_MS = 15 * 60 * 1000      # events can show up late in the SmartThings history
-HISTORY_SKIP_CAPS = ("alexaVoice",)      # what was said to an Echo is never stored
+HISTORY_SKIP_CAPS: tuple[str, ...] = ()  # capabilities never stored (none at the moment)
+HISTORY_SHORT_CAPS = {"alexaVoice": 7 * 86400}   # what was said to an Echo: kept 7 days, then removed
 HISTORY_HIDE = ("code", "password", "pin", "token", "secret")
 
 
@@ -8280,6 +8296,12 @@ class History:
                                               txt TEXT NOT NULL DEFAULT '', PRIMARY KEY(d, a, t, txt)) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS events_t ON events(t);
             CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+            CREATE TABLE IF NOT EXISTS alexa_requests(n INTEGER PRIMARY KEY, t INTEGER NOT NULL, locale TEXT, type TEXT,
+                                                      intent TEXT, item_value TEXT, item_er TEXT, item_er_value TEXT,
+                                                      list_value TEXT, list_er TEXT, list_er_value TEXT, said TEXT,
+                                                      end_session INTEGER, new_session INTEGER, pending TEXT, user TEXT,
+                                                      reason TEXT, error TEXT, raw TEXT NOT NULL UNIQUE);
+            CREATE INDEX IF NOT EXISTS alexa_requests_t ON alexa_requests(t);
         """)
         self.db.commit()
 
@@ -8372,6 +8394,87 @@ class History:
                 self.db.commit()
         return gone
 
+    def expire_short(self, now_ms: int | None = None) -> int:
+        """Remove the events of the short-lived capabilities (HISTORY_SHORT_CAPS) that are older than their days."""
+        now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+        gone = 0
+        with self.lock:
+            for cap, secs in HISTORY_SHORT_CAPS.items():
+                gone += self.db.execute("DELETE FROM events WHERE t < ? AND a IN (SELECT n FROM attrs WHERE capability LIKE ?)",
+                                        (now_ms - secs * 1000, f"%{cap}%")).rowcount
+            self.db.commit()
+        return gone
+
+    @staticmethod
+    def alexa_row(line: str) -> tuple | None:
+        """One line of a requests-YYYY-MM-DD.jsonl file of the Alexa skill as a row of alexa_requests, None = skip."""
+        raw = line.strip()
+        if not raw:
+            return None
+        try:
+            j = json.loads(raw)
+        except ValueError:
+            return None
+        if not isinstance(j, dict):
+            return None
+        try:
+            when = dt.datetime.fromisoformat(str(j.get("time") or "").replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        ms = int((when if when.tzinfo else when.replace(tzinfo=dt.timezone.utc)).timestamp() * 1000)
+        slots = j.get("slots") if isinstance(j.get("slots"), dict) else {}
+
+        def txt(v: Any) -> str | None:
+            if v is None or v == "":
+                return None
+            return (v if isinstance(v, str) else json.dumps(v, ensure_ascii=False))[:2000]
+
+        def slot(name: str) -> tuple[str | None, str | None, str | None]:
+            x = slots.get(name) if isinstance(slots.get(name), dict) else {}
+            return txt(x.get("value")), txt(x.get("er")), txt(x.get("er_value"))
+
+        def flag(v: Any) -> int | None:
+            return None if v is None else int(bool(v))
+        return (ms, txt(j.get("locale")), txt(j.get("type")), txt(j.get("intent")), *slot("Item"), *slot("List"),
+                txt(j.get("said")), flag(j.get("end")), flag(j.get("new_session")), txt(j.get("pending")),
+                txt(j.get("user")), txt(j.get("reason")), txt(j.get("error")), raw)
+
+    def add_alexa(self, lines: list[str]) -> int:
+        """Store the request lines of the Alexa skill; a line that is already stored is ignored."""
+        rows = [r for r in (self.alexa_row(x) for x in lines) if r]
+        if not rows:
+            return 0
+        with self.lock:
+            before = self.db.total_changes
+            self.db.executemany(
+                "INSERT OR IGNORE INTO alexa_requests(t, locale, type, intent, item_value, item_er, item_er_value, "
+                "list_value, list_er, list_er_value, said, end_session, new_session, pending, user, reason, error, raw) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+            added = self.db.total_changes - before
+            self.db.commit()
+            return added
+
+    def alexa_count(self) -> int:
+        with self.lock:
+            return int(self.db.execute("SELECT COUNT(*) FROM alexa_requests").fetchone()[0])
+
+    def alexa_list(self, since_ms: int | None = None, text: str = "", limit: int = 100) -> list[dict[str, Any]]:
+        """Requests of the Alexa skill, newest first; text = only those with it in item, list, said or intent."""
+        cols = ("t", "locale", "type", "intent", "item_value", "item_er", "item_er_value", "list_value", "list_er",
+                "list_er_value", "said", "end_session", "new_session", "pending", "user", "reason", "error")
+        q = f"SELECT {', '.join(cols)} FROM alexa_requests WHERE t >= ?"
+        args: list[Any] = [since_ms or 0]
+        if text:
+            like = "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            q += " AND (" + " OR ".join(f"{c} LIKE ? ESCAPE '\\'" for c in (
+                "item_value", "item_er_value", "list_value", "list_er_value", "said", "intent")) + ")"
+            args += [like] * 6
+        q += " ORDER BY t DESC, n DESC LIMIT ?"
+        args.append(limit)
+        with self.lock:
+            rows = self.db.execute(q, args).fetchall()
+        return [dict(zip(cols, r)) for r in rows]
+
     def events(self, device_id: str, since_ms: int, until_ms: int | None = None, limit: int = 200000) -> list[dict]:
         """Events of one device in the shape of the SmartThings history (for series_compact), oldest first."""
         with self.lock:
@@ -8400,10 +8503,16 @@ class History:
                 "SELECT d.label, a.attribute, COUNT(*) c FROM events e JOIN devices d ON d.n=e.d JOIN attrs a ON a.n=e.a "
                 "WHERE e.t >= ? GROUP BY e.d, e.a ORDER BY c DESC LIMIT 10", ((time.time() - 86400) * 1000,)).fetchall()
 
+            an, alo, ahi = self.db.execute("SELECT COUNT(*), MIN(t), MAX(t) FROM alexa_requests").fetchone()
+            voice = self.db.execute("SELECT COUNT(*) FROM events WHERE a IN (SELECT n FROM attrs WHERE capability LIKE ?)",
+                                    ("%alexaVoice%",)).fetchone()[0]
+
         def iso(ms: int | None) -> str | None:
             return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(ms / 1000)) if ms is not None else None
         return {"events": n, "devices": devs, "oldest": iso(lo), "newest": iso(hi), "events_last_24h": day,
-                "size_mb": round(self.size() / 1024 ** 2, 1), "busiest_last_24h": [f"{a} {b}: {c}" for a, b, c in top]}
+                "size_mb": round(self.size() / 1024 ** 2, 1), "busiest_last_24h": [f"{a} {b}: {c}" for a, b, c in top],
+                "echo_requests": {"count": an, "oldest": iso(alo), "newest": iso(ahi), "kept": "without limit"},
+                "echo_voice_events": {"count": voice, "kept": "7 days"}}
 
 
 HISTORY: History | None = None
@@ -8456,6 +8565,154 @@ async def history_collect(max_pages: int = 3000) -> dict[str, int]:
     return {"pages": pages, "seen": seen, "added": added}
 
 
+# The private Alexa skill writes one JSON line per request to requests-YYYY-MM-DD.jsonl and keeps 7 days; the
+# folder is served read-only as a plain directory listing. Every request is copied into history.db (alexa_requests).
+ALEXA_REQ_URL = "https://home.stoeckel.nu/alexa-requests/"
+ALEXA_REQ_IP = "192.168.20.10"        # the name is connected to this address directly (empty = normal DNS)
+ALEXA_REQ_MAX = 32 * 1024 ** 2        # bytes per file or listing at most
+ALEXA_REQ_FILE = re.compile(r'href="(requests-(\d{4}-\d{2}-\d{2})\.jsonl)"')
+ALEXA_REQ_STATE: dict[str, Any] = {"error": None, "first": True}
+
+
+class _FixedResolver(AbstractResolver):
+    """One host name answered with a fixed address; TLS still checks the certificate against the name (SNI, Host)."""
+
+    def __init__(self, host: str, ip: str) -> None:
+        self.host, self.ip = host.lower(), ip
+        self.other = aiohttp.ThreadedResolver()
+
+    async def resolve(self, host: str, port: int = 0, family: int = socket.AF_INET) -> list[dict[str, Any]]:
+        if host.lower().rstrip(".") != self.host:
+            return await self.other.resolve(host, port, family)
+        fam = socket.AF_INET6 if ":" in self.ip else socket.AF_INET
+        return [{"hostname": host, "host": self.ip, "port": port, "family": fam, "proto": 0, "flags": socket.AI_NUMERICHOST}]
+
+    async def close(self) -> None:
+        await self.other.close()
+
+
+def alexa_requests_cfg(cfg: dict[str, Any] | None = None) -> tuple[str, str]:
+    c = claude_cfg(cfg)
+    url = str(c.get("alexa_requests_url") or ALEXA_REQ_URL).strip()
+    ip = c.get("alexa_requests_ip")
+    ip = ALEXA_REQ_IP if ip is None else str(ip).strip()
+    return (url if url.endswith("/") else url + "/"), ip
+
+
+async def _alexa_get(session: aiohttp.ClientSession, url: str) -> str:
+    async with session.get(url, headers={"User-Agent": f"stoeckie-bridge/{VERSION}"}) as r:
+        if r.status != 200:
+            raise RuntimeError(f"HTTP {r.status}")
+        body = bytearray()
+        async for chunk in r.content.iter_chunked(65536):
+            body += chunk
+            if len(body) > ALEXA_REQ_MAX:
+                raise RuntimeError("file too large")
+        return body.decode("utf-8", "replace")
+
+
+async def alexa_requests_collect(everything: bool = False, cfg: dict[str, Any] | None = None) -> dict[str, int]:
+    """Read the listing and copy the request files of today and yesterday (UTC) into history.db; all files when
+    everything is set or nothing is stored yet. Lines already stored are ignored."""
+    from urllib.parse import urlsplit
+    url, ip = alexa_requests_cfg(cfg)
+    h = await asyncio.to_thread(history_open)
+    if not everything and not await asyncio.to_thread(h.alexa_count):
+        everything = True
+    host = urlsplit(url).hostname or ""
+    connector = aiohttp.TCPConnector(resolver=_FixedResolver(host, ip)) if ip and host else None
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60), connector=connector) as session:
+        listing = await _alexa_get(session, url)
+        files = sorted(set(ALEXA_REQ_FILE.findall(listing)))
+        if not everything:
+            now = time.time()
+            days = {time.strftime("%Y-%m-%d", time.gmtime(now - d * 86400)) for d in (0, 1)}
+            files = [f for f in files if f[1] in days]
+        added = 0
+        for name, _day in files:
+            text = await _alexa_get(session, url + name)
+            added += await asyncio.to_thread(h.add_alexa, text.splitlines())
+    return {"files": len(files), "added": added}
+
+
+def _alexa_error(ex: BaseException) -> str:
+    """Short reason without the address or anything secret."""
+    if isinstance(ex, RuntimeError):
+        return str(ex)[:60]
+    if isinstance(ex, asyncio.TimeoutError):
+        return "timeout"
+    return type(ex).__name__[:60]
+
+
+async def alexa_requests_step() -> None:
+    """One run of the collector; a problem is logged once per change and never stops the bridge."""
+    try:
+        r = await alexa_requests_collect(everything=ALEXA_REQ_STATE["first"])
+    except asyncio.CancelledError:
+        raise
+    except Exception as ex:  # noqa: BLE001
+        err = _alexa_error(ex)
+        if err != ALEXA_REQ_STATE["error"]:
+            log.warning("[echo requests] reading the requests of the Alexa skill failed: %s", err)
+        ALEXA_REQ_STATE["error"] = err
+        return
+    if ALEXA_REQ_STATE["error"] is not None:
+        log.info("[echo requests] reading works again")
+    if ALEXA_REQ_STATE["first"]:
+        log.info("[echo requests] %d new request(s) from %d file(s)", r["added"], r["files"])
+    ALEXA_REQ_STATE["error"] = None
+    ALEXA_REQ_STATE["first"] = False
+
+
+def _amsterdam(ms: int) -> str:
+    try:
+        from zoneinfo import ZoneInfo
+        return dt.datetime.fromtimestamp(ms / 1000, ZoneInfo("Europe/Amsterdam")).strftime("%Y-%m-%d %H:%M:%S %Z")
+    except Exception:  # noqa: BLE001
+        return time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(ms / 1000))
+
+
+async def alexa_requests_tool(a: dict[str, Any]) -> dict[str, Any]:
+    """The tool alexa_requests: read only, from history.db."""
+    if not HISTORY_FILE.exists():
+        return {"alexa_requests": "no local history (claude.history in config.json)"}
+    h = str(a.get("hours") if a.get("hours") is not None else 72).strip().lower()
+    try:
+        hours = None if h in ("all", "") else float(h)
+    except ValueError:
+        raise ValueError("hours: a number or 'all'") from None
+    if hours is not None and hours <= 0:
+        hours = None
+    try:
+        limit = max(1, min(1000, int(a.get("limit") or 100)))
+    except (TypeError, ValueError):
+        raise ValueError("limit: a number from 1 to 1000") from None
+    text = " ".join(str(a.get("text") or "").split())[:100]
+    since = int((time.time() - hours * 3600) * 1000) if hours is not None else None
+    rows = await asyncio.to_thread(history_open().alexa_list, since, text, limit)
+    out = []
+    for r in rows:
+        x: dict[str, Any] = {"time_utc": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(r["t"] / 1000)),
+                             "time_local": _amsterdam(r["t"])}
+        for k in ("intent", "type", "locale"):
+            if r[k]:
+                x[k] = r[k]
+        for k in ("item", "list"):
+            s = {f: r[f"{k}_{f}"] for f in ("value", "er", "er_value") if r[f"{k}_{f}"]}
+            if s:
+                x[k] = s
+        for k in ("said", "pending", "reason", "error", "user"):
+            if r[k]:
+                x[k] = r[k]
+        if r["end_session"] is not None:
+            x["end"] = bool(r["end_session"])
+        if r["new_session"] is not None:
+            x["new_session"] = bool(r["new_session"])
+        out.append(x)
+    return {"hours": "all" if hours is None else (int(hours) if hours == int(hours) else hours), "text": text or None, "count": len(out),
+            "more": len(out) == limit, "requests": out}
+
+
 async def history_loop() -> None:
     await asyncio.sleep(120)
     first = True
@@ -8467,6 +8724,9 @@ async def history_loop() -> None:
                 if first or r["pages"] > 20:
                     log.info("[history] %d new event(s) from %d page(s)", r["added"], r["pages"])
                 first = False
+                gone = await asyncio.to_thread(history_open().expire_short)
+                if gone:
+                    log.debug("[history] %d Echo voice event(s) older than 7 days removed", gone)
                 if time.time() - last_prune > 6 * 3600:
                     last_prune = time.time()
                     gone = await asyncio.to_thread(history_open().prune, history_max_bytes())
@@ -8474,6 +8734,8 @@ async def history_loop() -> None:
                         log.info("[history] over the size limit: %d oldest event(s) removed", gone)
         except Exception as ex:  # noqa: BLE001
             log.warning("[history] %s", str(ex)[:200])
+        if claude_cfg().get("history"):
+            await alexa_requests_step()
         await asyncio.sleep(HISTORY_EVERY)
 
 

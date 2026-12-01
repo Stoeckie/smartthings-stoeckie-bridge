@@ -1,6 +1,6 @@
 from lupa import lua53
 import pathlib
-SRC = pathlib.Path("/home/claude/smartthings-stoeckie-bridge/driver/src")
+SRC = pathlib.Path(__file__).resolve().parents[1] / "src"
 def test_push_dedup():
     lua = lua53.LuaRuntime(unpack_returned_tuples=True)
     t = open(SRC / "init.lua", encoding="utf-8").read()
