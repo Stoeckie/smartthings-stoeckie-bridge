@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-02b"
+VERSION = "2026-12-02c"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -6590,6 +6590,17 @@ async def st_tool(name: str, a: dict) -> Any:
                 **await asyncio.to_thread(history_open().stats)}
     if name == "alexa_requests":
         return await alexa_requests_tool(a)
+    if name == "delete_routine":
+        # only with the exact id and the exact current name, so a slip in one of the two deletes nothing
+        c = await st.load()
+        lid = c["loc"]["locationId"]
+        base = "https://client.smartthings.com/rules"
+        rule = await st.call("GET", f"{base}/{a['id']}?locationId={lid}")
+        if not rule or rule.get("name") != a.get("name"):
+            raise ValueError("id and name do not match one routine; nothing deleted")
+        await st.call("DELETE", f"{base}/{a['id']}?locationId={lid}")
+        log.info("[claude] routine deleted %s", rule["name"])
+        return {"deleted": rule["name"], "id": a["id"]}
     if name in ("list_app_routines", "get_routine", "update_routine", "create_routine"):
         # the routines made in the SmartThings app live on client.smartthings.com (the public /rules only shows
         # rules made through the API by the same client)
@@ -6751,6 +6762,10 @@ CLAUDE_TOOLS = [
      "apply = true it only reports what would change.",
      "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}, "apply": {"type": "boolean"},
                                                       "hidden": {"type": "boolean"}}}},
+    {"name": "delete_routine", "description": "Delete one routine. Only after the owner asked for this routine in "
+     "the chat. id = the exact routine id, name = its exact current name (both must match). Cannot be undone.",
+     "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "name": {"type": "string"}},
+                     "required": ["id", "name"]}},
     {"name": "run_routine", "description": "Run a routine by exact name or id.",
      "inputSchema": {"type": "object", "properties": {"routine": {"type": "string"}}, "required": ["routine"]}},
 ]

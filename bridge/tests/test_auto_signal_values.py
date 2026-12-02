@@ -83,3 +83,30 @@ def test_other_kinds_and_shades_without_a_position_stay_as_they_are():
 
 def test_tool_is_listed():
     assert any(t["name"] == "auto_signal_values" for t in sb.CLAUDE_TOOLS)
+
+
+def test_delete_routine_needs_the_matching_id_and_name():
+    import asyncio
+    calls = []
+
+    class FakeST:
+        async def load(self):
+            return {"loc": {"locationId": "L"}}
+
+        async def call(self, method, url, body=None):
+            calls.append(method)
+            return {"id": "r1", "name": "zz Test"} if method == "GET" else None
+
+    old, sb.ST_CLOUD = sb.ST_CLOUD, FakeST()
+    try:
+        fn = sb.st_tool
+        try:
+            asyncio.run(fn("delete_routine", {"id": "r1", "name": "other"}))
+            assert False
+        except ValueError:
+            pass
+        assert calls == ["GET"]
+        r = asyncio.run(fn("delete_routine", {"id": "r1", "name": "zz Test"}))
+        assert r["deleted"] == "zz Test" and calls[-1] == "DELETE"
+    finally:
+        sb.ST_CLOUD = old
