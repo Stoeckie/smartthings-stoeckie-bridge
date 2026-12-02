@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-02a"
+VERSION = "2026-12-02b"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -6610,7 +6610,8 @@ async def st_tool(name: str, a: dict) -> Any:
         if not isinstance(rule, dict) or not rule.get("name") or not isinstance(rule.get("actions"), list):
             raise ValueError("rule must be an object with name and actions")
         body = {"name": rule["name"], "actions": rule["actions"]}
-        for k in ("timeZoneId", "sequence"):
+        # meta too: without it a hidden rule (meta.hidden) becomes a visible routine in the app
+        for k in ("timeZoneId", "sequence", "meta"):
             if k in rule:
                 body[k] = rule[k]
         if name == "update_routine":
@@ -6633,11 +6634,18 @@ async def st_tool(name: str, a: dict) -> Any:
             acts, n = auto_signal_values(rule.get("actions"))
             row = {"name": rule.get("name"), "id": x["id"], "parts": len(rule.get("actions") or []),
                    "parts_after": len(acts), "changed": n}
+            meta = rule.get("meta")
+            if isinstance(a.get("hidden"), bool) and bool((meta or {}).get("hidden")) != a["hidden"]:
+                meta = {**(meta or {}), "hidden": a["hidden"]}
+                row["hidden"] = a["hidden"]
+                n = n or -1   # only the hidden flag changes
             if n and a.get("apply"):
                 body = {"name": rule["name"], "actions": acts}
-                for k in ("timeZoneId", "sequence", "meta"):
+                for k in ("timeZoneId", "sequence"):
                     if k in rule:
                         body[k] = rule[k]
+                if meta is not None:
+                    body["meta"] = meta
                 try:
                     await st.call("PUT", f"{base}/{x['id']}?locationId={lid}", body)
                     row["applied"] = True
@@ -6729,7 +6737,7 @@ CLAUDE_TOOLS = [
                                                          "required": ["id"]}, "annotations": {"readOnlyHint": True}},
     {"name": "update_routine", "description": "Replace a routine by id with a new definition (object with name and "
      "actions in the Rules API format, as returned by get_routine). Always read it with get_routine first and keep "
-     "everything that should not change.",
+     "everything that should not change (also meta: a hidden rule has meta.hidden = true).",
      "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "rule": {"type": "object"}},
                      "required": ["id", "rule"]}},
     {"name": "create_routine", "description": "Create a new routine (object with name and actions in the Rules API "
@@ -6739,8 +6747,10 @@ CLAUDE_TOOLS = [
      "'zz Auto: wijziging', or the text in name) send the value with every level signal, so the Auto Mode driver "
      "(2026-12-02a or later) can ignore measuring errors: 'level:<lamp>' gets the lamp's level, 'shade:<shade>' is "
      "split into a part for the position (with value) and a part for open/closed (without). Parts that already "
-     "send a value stay as they are. Without apply = true it only reports what would change.",
-     "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}, "apply": {"type": "boolean"}}}},
+     "send a value stay as they are. hidden = true/false also sets whether the rules are hidden in the app. Without "
+     "apply = true it only reports what would change.",
+     "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}, "apply": {"type": "boolean"},
+                                                      "hidden": {"type": "boolean"}}}},
     {"name": "run_routine", "description": "Run a routine by exact name or id.",
      "inputSchema": {"type": "object", "properties": {"routine": {"type": "string"}}, "required": ["routine"]}},
 ]
