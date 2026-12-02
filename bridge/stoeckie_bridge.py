@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-01a"
+VERSION = "2026-12-02a"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -6619,6 +6619,33 @@ async def st_tool(name: str, a: dict) -> Any:
             r = await st.call("POST", f"{base}?locationId={lid}", body)
         log.info("[claude] routine %s %s", "updated" if name == "update_routine" else "created", body["name"])
         return {"id": (r or {}).get("id"), "name": (r or {}).get("name"), "status": (r or {}).get("status")}
+    if name == "auto_signal_values":
+        c = await st.load()
+        lid = c["loc"]["locationId"]
+        base = "https://client.smartthings.com/rules"
+        q = _norm(a.get("name") or "zz Auto: wijziging")
+        items = ((await st.call("GET", f"{base}?locationId={lid}&max=500")) or {}).get("items") or []
+        res = []
+        for x in items:
+            if q not in _norm(x.get("name")):
+                continue
+            rule = await st.call("GET", f"{base}/{x['id']}?locationId={lid}")
+            acts, n = auto_signal_values(rule.get("actions"))
+            row = {"name": rule.get("name"), "id": x["id"], "parts": len(rule.get("actions") or []),
+                   "parts_after": len(acts), "changed": n}
+            if n and a.get("apply"):
+                body = {"name": rule["name"], "actions": acts}
+                for k in ("timeZoneId", "sequence", "meta"):
+                    if k in rule:
+                        body[k] = rule[k]
+                try:
+                    await st.call("PUT", f"{base}/{x['id']}?locationId={lid}", body)
+                    row["applied"] = True
+                    log.info("[claude] routine %s: %d level signal(s) now send their value", rule["name"], n)
+                except Exception as e:
+                    row["error"] = str(e)[:300]
+            res.append(row)
+        return {"apply": bool(a.get("apply")), "rules": res}
     if name in ("list_routines", "run_routine"):
         c = await st.load()
         lid = c["loc"]["locationId"]
@@ -6708,6 +6735,12 @@ CLAUDE_TOOLS = [
     {"name": "create_routine", "description": "Create a new routine (object with name and actions in the Rules API "
      "format). Conditions can use remains (for example mode stays Away for 12 hours).",
      "inputSchema": {"type": "object", "properties": {"rule": {"type": "object"}}, "required": ["rule"]}},
+    {"name": "auto_signal_values", "description": "Auto Mode: make the hidden change rules (name contains "
+     "'zz Auto: wijziging', or the text in name) send the value with every level signal, so the Auto Mode driver "
+     "(2026-12-02a or later) can ignore measuring errors: 'level:<lamp>' gets the lamp's level, 'shade:<shade>' is "
+     "split into a part for the position (with value) and a part for open/closed (without). Parts that already "
+     "send a value stay as they are. Without apply = true it only reports what would change.",
+     "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}, "apply": {"type": "boolean"}}}},
     {"name": "run_routine", "description": "Run a routine by exact name or id.",
      "inputSchema": {"type": "object", "properties": {"routine": {"type": "string"}}, "required": ["routine"]}},
 ]
@@ -8873,6 +8906,86 @@ async def new_devices_loop() -> None:
         except Exception as ex:  # noqa: BLE001
             log.warning("[claude] new device watch: %s", str(ex)[:160])
         await asyncio.sleep(NEW_DEVICES_EVERY)
+
+
+# ---------------------------------------------------------------- Auto Mode: level signals with their value
+# The hidden "zz Auto: wijziging ..." rules of the Auto Mode driver signal every change of a zone's devices. Since
+# Auto Mode 2026-12-02a a level signal can carry the value (second argument), so the driver can ignore measuring
+# errors (a closed curtain that reports 3 % instead of 2 %). This rewrites such rules: "level:<lamp>" gets the
+# lamp's level, "shade:<shade>" is split into a rule part for the position (with the value) and one for
+# open/closed/opening (without). Parts that already send a value, and other kinds, stay as they are.
+AUTO_SIGNAL_CAP = "autoSignal"
+AUTO_LEVEL_ATTRS = {("switchLevel", "level"), ("windowShadeLevel", "shadeLevel")}
+
+
+def _strip_ids(x):
+    if isinstance(x, dict):
+        return {k: _strip_ids(v) for k, v in x.items() if k != "id"}
+    if isinstance(x, list):
+        return [_strip_ids(v) for v in x]
+    return x
+
+
+def _changes_operands(cond, out):
+    """Every device operand of a 'changes' condition anywhere in this condition."""
+    if isinstance(cond, dict):
+        ch = cond.get("changes")
+        if isinstance(ch, dict) and isinstance((ch.get("operand") or {}).get("device"), dict):
+            out.append(ch["operand"]["device"])
+        for k, v in cond.items():
+            if k not in ("then", "else", "changes"):
+                _changes_operands(v, out)
+    elif isinstance(cond, list):
+        for v in cond:
+            _changes_operands(v, out)
+    return out
+
+
+def _changes_if(dev, then):
+    op = {k: dev[k] for k in ("devices", "component", "capability", "attribute") if k in dev}
+    return {"changes": {"operand": {"device": {**op, "trigger": "Always"}, "type": "device"}}, "type": "changes",
+            "then": then, "sequence": {"then": "Parallel", "else": "Parallel"}}
+
+
+def auto_signal_values(actions):
+    """(new actions, number of rule parts changed) for the actions of one rule."""
+    out, changed = [], 0
+    for act in actions or []:
+        iff = act.get("if") if isinstance(act, dict) else None
+        then = (iff or {}).get("then") or []
+        cmd = None
+        if iff and len(then) == 1 and not iff.get("else"):
+            cmds = ((then[0].get("command") or {}).get("commands")) or []
+            if len(cmds) == 1 and str(cmds[0].get("capability", "")).endswith("." + AUTO_SIGNAL_CAP) \
+                    and cmds[0].get("command") == "signal":
+                cmd = cmds[0]
+        args = (cmd or {}).get("arguments") or []
+        src = str((args[0] or {}).get("string") or "") if len(args) == 1 and isinstance(args[0], dict) else ""
+        kind = src.split(":", 1)[0]
+        if kind not in ("level", "shade"):
+            out.append(act)
+            continue
+        ops = _changes_operands({k: v for k, v in iff.items() if k not in ("then", "else")}, [])
+        lev = [o for o in ops if (o.get("capability"), o.get("attribute")) in AUTO_LEVEL_ATTRS]
+        rest = [o for o in ops if (o.get("capability"), o.get("attribute")) not in AUTO_LEVEL_ATTRS]
+        if len(lev) != 1:
+            out.append(act)
+            continue
+
+        def signal(value_of=None):
+            a = [{"string": src, "type": "string"}]
+            if value_of:
+                val = {k: value_of[k] for k in ("devices", "component", "capability", "attribute") if k in value_of}
+                a.append({"device": {**val, "trigger": "Never"}, "type": "device"})
+            c = _strip_ids(then[0]["command"])
+            c["commands"] = [{**_strip_ids(cmd), "arguments": a}]
+            return [{"command": c, "type": "command"}]
+
+        out.append({"if": _changes_if(lev[0], signal(lev[0])), "type": "if"})
+        for o in rest:
+            out.append({"if": _changes_if(o, signal()), "type": "if"})
+        changed += 1
+    return out, changed
 
 
 # ---------------------------------------------------------------- Proxmox (admin tools for Claude)
