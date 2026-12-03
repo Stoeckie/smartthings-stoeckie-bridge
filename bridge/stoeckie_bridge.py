@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-02c"
+VERSION = "2026-12-03a"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -4747,7 +4747,7 @@ local. Keys stay in config.json and are never shown here.</p>
 <form method="post"><input type="hidden" name="section" value="tuya_fetch">
 <button type="submit">Fetch devices again (new device, new key after a reset)</button></form>
 <p class="top"><a href="#top">&#x2039; Back to the overview</a></p></div>
-{heatplan_card}{weatherboost_card}<h2 class="g">Home</h2>
+{heatplan_card}{weatherboost_card}{supplyboost_card}<h2 class="g">Home</h2>
 <div class="card part" id="velux"><h3>VELUX ACTIVE departure mode (optional)</h3>
 {st_velux}
 <p>To lock and unlock (departure mode: all windows and blinds blocked) from SmartThings.
@@ -4887,7 +4887,7 @@ def setup_anchor(section: str) -> str:
     return "#" + part if any(part in ids for _, ids in SETUP_GROUPS) else ""
 
 
-SETUP_GROUPS = [("Connections", ["hub", "winnet", "claude"]), ("Climate", ["fglair", "tuya", "heatplan", "weatherboost"]),
+SETUP_GROUPS = [("Connections", ["hub", "winnet", "claude"]), ("Climate", ["fglair", "tuya", "heatplan", "weatherboost", "supplyboost"]),
                 ("Home", ["velux", "rain", "history", "newdevices"]),
                 ("Appliances", ["aeg", "homeconnect", "samsung", "irobot"]), ("Voice", ["echo"]),
                 ("Network", ["unifi"]), ("Car", ["skoda"])]
@@ -5223,6 +5223,21 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
         else:
             out.append(("weatherboost", "Weather boost", "off", []))
 
+        # Supply boost
+        sb = sb_cfg(cfg)
+        if sb:
+            st_ = sb_state()
+            lines = [f"{sb['sensor']} below {sb['below']:g} C for {sb['after_min']:g} min while {', '.join(sb['floor_rooms'])} "
+                     f"asks: room \"{sb['room']}\" on {sb['t6']}; off at {sb['above']:g} C, after {sb['max_min']:g} min at most"]
+            if SB_LAST.get("supply") is not None:
+                lines.append(f"Supply now: {SB_LAST['supply']:g} C, floor asks: {'yes' if SB_LAST.get('floor') else 'no'}")
+            if SB_LAST.get("error"):
+                lines.append("Last check failed: " + str(SB_LAST["error"]))
+            summary = "boost on" if st_.get("on") else "no boost now"
+            out.append(("supplyboost", "Supply boost", summary, lines))
+        else:
+            out.append(("supplyboost", "Supply boost", "off", []))
+
         # Local history
         if claude_cfg(cfg).get("history"):
             try:
@@ -5369,6 +5384,7 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
                 .replace("{rain_thr}", html.escape(str(rb.get("threshold", RAIN_THRESHOLD))))
                 .replace("{heatplan_card}", heatplan_card(blocks.get("heatplan", "")))
                 .replace("{weatherboost_card}", wb_card(blocks.get("weatherboost", "")))
+                .replace("{supplyboost_card}", sb_card(blocks.get("supplyboost", "")))
                 .replace("{home_cards}", history_card(blocks.get("history", "")) + newdevices_card(blocks.get("newdevices", "")))
                 .replace("<h3>", '<p class="back"><a href="#top">&#x2039; Overview</a></p><h3>')
                 .replace("{velux_ip}", html.escape(str((load_config().get("velux") or {}).get("gateway_ip", ""))))
@@ -5511,6 +5527,39 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
             save_config(cfg)
             WB_FORECAST.update(fetched=0.0)
             log.info("[setup] weather boost %s", "off" if form.get("off") else "saved")
+        elif section == "supplyboost":
+            if form.get("off"):
+                cfg.pop("supply_boost", None)
+                st_ = sb_state()
+                if st_.get("on"):   # a room of its own still on the T6: the loop cannot take it away any more
+                    try:
+                        b = sb_cfg({"supply_boost": {"sensor": "x", "t6": str(form.get("t6") or "")}}) or {}
+                        old_b = sb_cfg(load_config()) or b
+                        c = await ST_CLOUD.load()
+                        t6_id = st_find_device(c, old_b["t6"])["deviceId"]
+                        await ST_CLOUD.call("POST", f"/devices/{t6_id}/commands", {"commands": [{
+                            "component": "main", "capability": "silvervalley08660.heatDemand", "command": "setRoom",
+                            "arguments": [old_b["room"], "off"]}]})
+                    except Exception as ex:  # noqa: BLE001
+                        log.warning("[supplyboost] taking the room away failed: %s", str(ex)[:120])
+                    sb_save({})
+            else:
+                new = {k: str(form.get(k, "")).strip()[:80] for k in ("sensor", "t6")}
+                if not new["sensor"] or not new["t6"]:
+                    return web.Response(status=400, text="enter the probe and the T6")
+                new["floor_rooms"] = [x.strip()[:40] for x in str(form.get("floor_rooms", "")).split(",") if x.strip()][:10]
+                try:
+                    for k in ("below", "above", "after_min", "max_min", "pause_min"):
+                        v = str(form.get(k, "")).strip().replace(",", ".")
+                        if v:
+                            new[k] = float(v)
+                except ValueError:
+                    return web.Response(status=400, text="temperatures and minutes are numbers")
+                if "below" in new and "above" in new and new["above"] <= new["below"]:
+                    return web.Response(status=400, text="warm again must be above too cold")
+                cfg["supply_boost"] = new
+            save_config(cfg)
+            log.info("[setup] supply boost %s", "off" if form.get("off") else "saved")
         elif section == "heatplan_plan":
             hp = heatplan_cfg(cfg)
             if not hp:
@@ -8306,6 +8355,163 @@ def wb_card(status: str = "") -> str:
             '<p class="top"><a href="#top">&#x2039; Back to the overview</a></p></div>\n')
 
 
+# ---------------------------------------------------------------- supply boost (config "supply_boost")
+# The floor heating gets its water from a mixing valve on the manifold. With one room asking, the T6 asks the boiler
+# for only a little (OpenTherm: its setpoint is the room temperature + stepPerRoom x rooms), the boiler modulates low
+# and the floor can get lukewarm water: the kitchen then loses ground on a cold night. A probe on the supply of the
+# manifold shows that. When a floor room asks and the supply stays below "below" for "after_min" minutes, the bridge
+# adds one room of its own to the heat demand of the T6 (setRoom), so the T6 asks the boiler for more. It is taken
+# away when the supply is "above" or warmer, when no floor room asks any more, after "max_min" minutes (then a
+# pause of "pause_min"), or when the probe has not reported for 30 minutes.
+#   "supply_boost": {"sensor": "Climate Manifold Supply (bottom)", "t6": "Thermostat Kitchen T6",
+#                    "floor_rooms": ["Keuken", "Huiskamer"], "below": 33, "above": 36, "after_min": 20,
+#                    "max_min": 180, "pause_min": 60, "room": "Floor supply"}
+SB_FILE = DATA / "supply-boost.json"
+SB_LOCK = asyncio.Lock()
+SB_STALE = 30 * 60
+SB_LAST: dict[str, Any] = {"supply": None, "at": None, "floor": None, "error": None}
+
+
+def sb_cfg(cfg: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    b = (cfg if cfg is not None else load_config()).get("supply_boost")
+    if not isinstance(b, dict) or not b.get("sensor") or not b.get("t6"):
+        return None
+
+    def num(k: str, d: float, lo: float, hi: float) -> float:
+        try:
+            return max(lo, min(hi, float(b.get(k, d))))
+        except (TypeError, ValueError):
+            return d
+    below = num("below", 33.0, 15.0, 60.0)
+    rooms = [str(r).strip() for r in (b.get("floor_rooms") or []) if str(r).strip()]
+    return {"sensor": str(b["sensor"]), "t6": str(b["t6"]), "floor_rooms": rooms or ["Keuken", "Huiskamer"],
+            "below": below, "above": max(below + 0.5, num("above", below + 3.0, 15.0, 65.0)),
+            "after_min": num("after_min", 20.0, 0.0, 240.0), "max_min": num("max_min", 180.0, 10.0, 1440.0),
+            "pause_min": num("pause_min", 60.0, 0.0, 1440.0), "room": str(b.get("room") or "Floor supply")[:40]}
+
+
+def sb_state() -> dict[str, Any]:
+    try:
+        s = json.loads(SB_FILE.read_text(encoding="utf-8"))
+        return s if isinstance(s, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def sb_save(s: dict[str, Any]) -> None:
+    tmp = SB_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(s), encoding="utf-8")
+    tmp.replace(SB_FILE)
+
+
+def sb_floor_asks(b: dict[str, Any], summary: Any) -> bool:
+    """Does a floor room ask for heat? The T6 lists the rooms that ask in its summary (comma separated)."""
+    asking = {x.strip().lower() for x in re.split(r"[,;]", str(summary or "")) if x.strip()}
+    return any(r.lower() in asking for r in b["floor_rooms"])
+
+
+def sb_step(b: dict[str, Any], s: dict[str, Any], now: float, supply: float | None, supply_at: float | None,
+            floor: bool, t6_heat: bool) -> tuple[dict[str, Any], str | None, str]:
+    """One decision: (new state, "on" / "off" / None to send to the T6, reason)."""
+    s = dict(s)
+    on = bool(s.get("on"))
+    fresh = supply is not None and supply_at is not None and now - supply_at <= SB_STALE
+    if on:
+        why = ("supply %.1f C" % supply if fresh and supply >= b["above"] else
+               "no floor room asks" if not floor else "the T6 is not heating" if not t6_heat else
+               "probe silent" if not fresh else
+               "max %d min" % b["max_min"] if now - float(s.get("since") or now) >= b["max_min"] * 60 else "")
+        if why:
+            s.update(on=False, low_since=None, since=None)
+            if why.startswith("max"):
+                s["pause_until"] = now + b["pause_min"] * 60
+            return s, "off", why
+        return s, None, ""
+    if not (floor and t6_heat and fresh and supply < b["below"]):
+        if s.get("low_since"):
+            s["low_since"] = None
+        return s, None, ""
+    if now < float(s.get("pause_until") or 0):
+        return s, None, ""
+    if not s.get("low_since"):
+        s["low_since"] = now
+    if now - float(s["low_since"]) >= b["after_min"] * 60:
+        s.update(on=True, since=now)
+        return s, "on", "supply %.1f C below %g for %d min" % (supply, b["below"], b["after_min"])
+    return s, None, ""
+
+
+async def sb_run() -> None:
+    b = sb_cfg()
+    if not b or not STCloud.configured():
+        return
+    async with SB_LOCK:
+        c = await ST_CLOUD.load()
+        sensor_id = st_find_device(c, b["sensor"])["deviceId"]
+        t6_id = st_find_device(c, b["t6"])["deviceId"]
+        j = await ST_CLOUD.call("GET", f"/devices/{sensor_id}/components/main/capabilities/temperatureMeasurement/status")
+        t = (j or {}).get("temperature") or {}
+        supply = float(t["value"]) if isinstance(t.get("value"), (int, float)) else None
+        try:
+            supply_at = dt.datetime.fromisoformat(str(t.get("timestamp")).replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            supply_at = None
+        st = await ST_CLOUD.call("GET", f"/devices/{t6_id}/components/main/status")
+        summary = (((st or {}).get("silvervalley08660.heatDemand") or {}).get("summary") or {}).get("value")
+        opstate = (((st or {}).get("thermostatOperatingState") or {}).get("thermostatOperatingState") or {}).get("value")
+        mode = (((st or {}).get("thermostatMode") or {}).get("thermostatMode") or {}).get("value")
+        floor = sb_floor_asks(b, summary)
+        SB_LAST.update(supply=supply, at=supply_at, floor=floor, error=None)
+        s = sb_state()
+        new, send, why = sb_step(b, s, time.time(), supply, supply_at, floor, mode == "heat" or opstate == "heating")
+        if send:
+            await ST_CLOUD.call("POST", f"/devices/{t6_id}/commands", {"commands": [{
+                "component": "main", "capability": "silvervalley08660.heatDemand", "command": "setRoom",
+                "arguments": [b["room"], send]}]})
+            log.info("[supplyboost] %s: room %s %s (%s)", b["t6"], b["room"], send, why)
+        if new != s:
+            sb_save(new)
+
+
+async def sb_loop() -> None:
+    await asyncio.sleep(70)
+    while True:
+        try:
+            await asyncio.wait_for(sb_run(), 120)
+        except asyncio.CancelledError:
+            raise
+        except BaseException as ex:  # noqa: BLE001
+            SB_LAST["error"] = f"{type(ex).__name__}: {str(ex)[:120]}"
+            log.warning("[supplyboost] %s", SB_LAST["error"])
+        await asyncio.sleep(120)
+
+
+def sb_card(status: str = "") -> str:
+    raw = load_config().get("supply_boost")
+    b = sb_cfg() or sb_cfg({"supply_boost": {"sensor": "Climate Manifold Supply (bottom)", "t6": "Thermostat Kitchen T6"}})
+    off = ('<form method="post"><input type="hidden" name="section" value="supplyboost"><input type="hidden" name="off" value="1">'
+           '<button type="submit">Turn off</button></form>') if isinstance(raw, dict) else ""
+
+    def f(name: str, label: str, val: Any, kind: str = "number", extra: str = 'step="0.5"') -> str:
+        return (f'<label>{label}</label><input name="{name}" type="{kind}" {extra if kind == "number" else ""} '
+                f'value="{html.escape(str(val if not isinstance(val, float) else f"{val:g}"))}" required>')
+    return ('<div class="card part" id="supplyboost"><h3>Supply boost (optional)</h3>' + status +
+            '<p>With one room asking, the T6 asks the boiler for only a little and the floor can get lukewarm water. '
+            'When a floor room asks and the probe on the supply of the manifold stays too cold, the bridge adds one '
+            'room of its own to the heat demand of the T6, so it asks the boiler for more. Taken away when the supply '
+            'is warm again, when no floor room asks, after the maximum time (then a pause), or when the probe is silent '
+            'for 30 minutes.</p><form method="post"><input type="hidden" name="section" value="supplyboost">'
+            + f("sensor", "Supply probe (name in SmartThings)", b["sensor"], "text")
+            + f("t6", "T6 with heat demand (name in SmartThings)", b["t6"], "text")
+            + f("floor_rooms", "Floor rooms (as the T6 lists them, comma separated)", ", ".join(b["floor_rooms"]), "text")
+            + f("below", "Supply too cold below (C)", b["below"]) + f("above", "Warm again at (C)", b["above"])
+            + f("after_min", "Too cold for (minutes) before the boost", b["after_min"], extra='step="1"')
+            + f("max_min", "Boost at most (minutes)", b["max_min"], extra='step="1"')
+            + f("pause_min", "Pause after the maximum (minutes)", b["pause_min"], extra='step="1"')
+            + '<button type="submit">Save supply boost</button></form>' + off +
+            '<p class="top"><a href="#top">&#x2039; Back to the overview</a></p></div>\n')
+
+
 # ---------------------------------------------------------------- local history (claude.history)
 # Every event SmartThings has of the home, kept in a SQLite file next to config.json: SmartThings itself keeps 7 days.
 # Raw events, nothing is averaged away; when the file passes its size limit the oldest events go first.
@@ -9850,7 +10056,7 @@ async def claude_start() -> None:
             await asyncio.sleep(12 * 3600)
 
     for name, coro in (("st login", keep_st_login()), ("new devices", new_devices_loop()), ("history", history_loop()),
-                       ("heat plan", heatplan_loop()), ("weather boost", wb_loop())):
+                       ("heat plan", heatplan_loop()), ("weather boost", wb_loop()), ("supply boost", sb_loop())):
         task = asyncio.create_task(coro, name=name)
         BACKGROUND.append(task)                               # the event loop itself only keeps a weak reference
         task.add_done_callback(background_done)
