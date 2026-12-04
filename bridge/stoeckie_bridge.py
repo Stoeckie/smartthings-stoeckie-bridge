@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-05i"
+VERSION = "2026-12-05j"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -1938,24 +1938,26 @@ class EchoCloud:
         except Exception as ex:  # noqa: BLE001
             log.info("[echo] operations: %s", safe_err(ex))
             cand = []
-        tries = [o for o in cand if "disable" not in o.lower() and "off" not in o.lower()][:6]
-        for op in tries:
-            reqs = [{"endpointId": ep, "featureName": "motionSensor", "featureOperationName": op} for ep in motion_eps]
-            if op.lower().startswith("set"):
-                for r in reqs:
-                    r["payload"] = {"enablementState": "ENABLED"}
+        # setEnablement is the one (NOT_FOUND with a wrong payload, BAD_REQUEST for the others); try payload shapes
+        payloads = [{"enablementState": "ENABLED"}, {"enablementStateValue": "ENABLED"}, {"enablement": "ENABLED"},
+                    {"state": "ENABLED"}, {"value": "ENABLED"}, {"enabled": True}]
+        for pl in payloads:
+            reqs = [{"endpointId": ep, "featureName": "motionSensor", "featureOperationName": "setEnablement",
+                     "payload": pl} for ep in motion_eps]
             try:
                 status, js, body = await self._alexa_json("post", "/nexus/v1/graphql", {
                     "operationName": "setEndpointFeatures", "query": mut,
                     "variables": {"setEndpointFeaturesInput": {"featureControlRequests": reqs}}})
                 d = (((js or {}).get("data") or {}).get("setEndpointFeatures") or {}) if isinstance(js, dict) else {}
                 codes = [r.get("code") for r in d.get("featureControlResponses") or []]
-                errs = [str(e.get("code") or e.get("message"))[:80] for e in (d.get("errors") or []) + ((js or {}).get("errors") or [] if isinstance(js, dict) else [])]
-                log.info("[echo] motion on (%s): HTTP %s, codes %s, errors %s", op, status, codes, errs[:3])
+                errs = [(str(e.get("code")), str(e.get("message"))[:120]) for e in (d.get("errors") or []) +
+                        ((js or {}).get("errors") or [] if isinstance(js, dict) else [])]
+                log.info("[echo] motion on %s: HTTP %s, codes %s, errors %s", sorted(pl), status, codes,
+                         sorted(set(errs))[:3])
                 if codes and all(str(c).upper() in ("SUCCESS", "OK", "200") for c in codes):
                     return
             except Exception as ex:  # noqa: BLE001
-                log.info("[echo] motion on (%s): %s", op, safe_err(ex))
+                log.info("[echo] motion on %s: %s", sorted(pl), safe_err(ex))
 
     # Amazon answers the smart home GraphQL and state calls only to the Alexa app's identity (403 with the website
     # one); the same user agent as alexapy 1.38+ (RequestProfile.WEB_API).
