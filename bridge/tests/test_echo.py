@@ -290,3 +290,14 @@ def test_sensors():
     ]}
     assert sb.echo_temps_from(js) == {"e-kitchen": 21.4, "e-f": 20.0}
     assert sb.echo_temps_from(None) == {} and sb.echo_temps_from({"deviceStates": None}) == {}
+
+
+def test_appliances_in():
+    gql = {"data": {"endpoints": {"items": [{"legacyAppliance": {"applianceTypes": ["X"], "entityId": "a"}},
+                                            {"legacyAppliance": None}]}}}
+    assert [a["entityId"] for a in sb.echo_appliances_in(gql)] == ["a"]
+    import json as j
+    nd = {"locationDetails": {"locationDetails": {"L": {"amazonBridgeDetails": {"amazonBridgeDetails": {"B": {
+        "applianceDetails": {"applianceDetails": {"k1": {"applianceTypes": ["TEMPERATURE_SENSOR"], "entityId": "b"}}}}}}}}}}
+    assert [a["entityId"] for a in sb.echo_appliances_in({"networkDetail": j.dumps(nd)})] == ["b"]
+    assert sb.echo_appliances_in(None) == []

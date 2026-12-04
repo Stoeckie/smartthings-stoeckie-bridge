@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-04b"
+VERSION = "2026-12-04c"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -1293,6 +1293,29 @@ def echo_sensors_from(appliances: Any) -> tuple[dict[str, str], dict[str, list[s
     return temp, kinds
 
 
+def echo_appliances_in(js: Any, out: list | None = None, depth: int = 0) -> list[dict[str, Any]]:
+    """Every appliance dict (one with applianceTypes) anywhere in an Alexa answer (GraphQL or the older phoenix one,
+    whose networkDetail is a JSON string)."""
+    out = [] if out is None else out
+    if depth > 12:
+        return out
+    if isinstance(js, str) and js[:1] == "{" and "applianceTypes" in js:
+        try:
+            js = json.loads(js)
+        except ValueError:
+            return out
+    if isinstance(js, dict):
+        if "applianceTypes" in js:
+            out.append(js)
+            return out
+        for v in js.values():
+            echo_appliances_in(v, out, depth + 1)
+    elif isinstance(js, list):
+        for v in js:
+            echo_appliances_in(v, out, depth + 1)
+    return out
+
+
 def echo_temps_from(js: Any) -> dict[str, float]:
     """entityId -> temperature in °C from Alexa's /api/phoenix/state answer."""
     out: dict[str, float] = {}
@@ -1698,7 +1721,7 @@ class EchoCloud:
         """Built-in temperature sensors (Echo 4th gen, Dot 5th gen and newer). The list every 6 hours, values each run."""
         from alexapy import AlexaAPI
         if time.time() - self.sensors_at > 6 * 3600:
-            apps = await AlexaAPI.get_network_details(self.login) or []
+            apps = await self._appliances()
             self.temp_ids, kinds = echo_sensors_from(apps)
             self.sensors_at = time.time()
             for serial, k in kinds.items():
@@ -1720,6 +1743,28 @@ class EchoCloud:
         for serial, eid in self.temp_ids.items():
             if eid in temps:
                 self._set(serial, {"temperature": temps[eid]})
+
+    async def _appliances(self) -> list[dict[str, Any]]:
+        """Alexa's smart home appliances: GraphQL first, the older phoenix list when that gives none."""
+        from alexapy import AlexaAPI
+        from alexapy.helpers import get_json_value
+        from alexapy.const import GQL_SMARTHOME_QUERY
+        for how, method, path, data in (("graphql", "post", "/nexus/v1/graphql", {"query": GQL_SMARTHOME_QUERY}),
+                                        ("phoenix", "get", "/api/phoenix", None)):
+            try:
+                r = await AlexaAPI._static_request(method, self.login, path, data=data)
+                js, *_ = await get_json_value(r, None, dict)
+                apps = echo_appliances_in(js)
+                if not apps:
+                    err = (js or {}).get("errors") if isinstance(js, dict) else None
+                    log.info("[echo] %s: HTTP %s, no appliances (keys %s%s)", how, getattr(r, "status", "?"),
+                             sorted(js)[:8] if isinstance(js, dict) else type(js).__name__,
+                             ", error " + str((err or [{}])[0].get("message"))[:120] if isinstance(err, list) else "")
+                    continue
+                return apps
+            except Exception as ex:  # noqa: BLE001
+                log.info("[echo] %s: %s", how, safe_err(ex))
+        return []
 
     async def _sensor_loop(self) -> None:
         while True:
