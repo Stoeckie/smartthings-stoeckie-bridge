@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-04g"
+VERSION = "2026-12-04h"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -1735,6 +1735,12 @@ class EchoCloud:
                                           "dms" if a.get("alexaDeviceIdentifierList") else "-")
                         seen[k] = seen.get(k, 0) + 1
                 log.info("[echo] %d appliance(s): %s", len(apps or []), "; ".join("%s x%d" % kv for kv in sorted(seen.items()))[:1500])
+                for a in apps if isinstance(apps, list) else []:
+                    if isinstance(a, dict) and ("TEMPERATURE" in json.dumps(a.get("applianceTypes"))
+                                                or "Temperature" in json.dumps(a.get("capabilities"))):
+                        log.info("[echo] temperature appliance: maker %s, types %s, via %s, keys %s, dms %d",
+                                 a.get("manufacturerName"), a.get("applianceTypes"), a.get("connectedVia"),
+                                 sorted(a)[:20], len(a.get("alexaDeviceIdentifierList") or []))
         if not self.temp_ids:
             return
         status, js, body = await self._alexa_json("post", "/api/phoenix/state", {"stateRequests": [
