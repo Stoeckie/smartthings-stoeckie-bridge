@@ -301,3 +301,15 @@ def test_appliances_in():
         "applianceDetails": {"applianceDetails": {"k1": {"applianceTypes": ["TEMPERATURE_SENSOR"], "entityId": "b"}}}}}}}}}}
     assert [a["entityId"] for a in sb.echo_appliances_in({"networkDetail": j.dumps(nd)})] == ["b"]
     assert sb.echo_appliances_in(None) == []
+
+
+def test_gql_temps():
+    ep = {"data": {"endpoints": {"items": [{"id": "amzn1.ep.1", "legacyAppliance": {"entityId": "e1", "applianceTypes": []}},
+                                           {"id": "x", "legacyAppliance": None}]}}}
+    assert sb.echo_endpoint_ids(ep) == {"e1": "amzn1.ep.1"}
+    js = {"data": {"listEndpoints": {"endpoints": [{"endpointId": "amzn1.ep.1", "features": [
+        {"name": "temperatureSensor", "properties": [{"__typename": "TemperatureSensor",
+                                                      "value": {"value": 19.84, "scale": "CELSIUS"}}]},
+        {"name": "other", "properties": [{"__typename": "Power"}]}]}]}}}
+    assert sb.echo_gql_temps(js) == {"amzn1.ep.1": 19.8}
+    assert sb.echo_gql_temps(None) == {}

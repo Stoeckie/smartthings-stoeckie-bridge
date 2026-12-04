@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-04i"
+VERSION = "2026-12-04j"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -1316,6 +1316,47 @@ def echo_appliances_in(js: Any, out: list | None = None, depth: int = 0) -> list
     return out
 
 
+ECHO_GQL_ENDPOINTS = """query CustomerSmartHome { endpoints(endpointsQueryParams: { paginationParams: { disablePagination: true } })
+ { items { id legacyAppliance { applianceId applianceTypes manufacturerName entityId capabilities
+ alexaDeviceIdentifierList } } } }"""
+ECHO_GQL_TEMPS = """query getEndpointFeatures($endpointIds: [String]!) { listEndpoints(listEndpointsInput: {
+ latencyTolerance: LOW, endpointIds: $endpointIds, includeHouseholdDevices: true }) { endpoints { endpointId: id
+ features { name properties { __typename ... on TemperatureSensor { value { value scale } } } } } } }"""
+
+
+def echo_endpoint_ids(js: Any) -> dict[str, str]:
+    """entityId -> GraphQL endpoint id from the endpoints answer."""
+    out: dict[str, str] = {}
+    items = ((((js or {}).get("data") or {}).get("endpoints") or {}).get("items") or []) if isinstance(js, dict) else []
+    for it in items:
+        if isinstance(it, dict) and it.get("id") and isinstance(it.get("legacyAppliance"), dict):
+            e = it["legacyAppliance"].get("entityId")
+            if e:
+                out[str(e)] = str(it["id"])
+    return out
+
+
+def echo_gql_temps(js: Any) -> dict[str, float]:
+    """endpoint id -> temperature in °C from the getEndpointFeatures answer."""
+    out: dict[str, float] = {}
+    rows = ((((js or {}).get("data") or {}).get("listEndpoints") or {}).get("endpoints") or []) if isinstance(js, dict) else []
+    for row in rows:
+        try:
+            for f in row.get("features") or []:
+                for p in f.get("properties") or []:
+                    if p.get("__typename") != "TemperatureSensor":
+                        continue
+                    v = p.get("value") or {}
+                    t = float(v.get("value"))
+                    if str(v.get("scale") or "CELSIUS").upper().startswith("F"):
+                        t = (t - 32) * 5 / 9
+                    if -40 < t < 80:
+                        out[str(row["endpointId"])] = round(t, 1)
+        except (TypeError, ValueError, AttributeError, KeyError):
+            continue
+    return out
+
+
 def echo_temps_from(js: Any) -> dict[str, float]:
     """entityId -> temperature in °C from Alexa's /api/phoenix/state answer."""
     out: dict[str, float] = {}
@@ -1737,12 +1778,31 @@ class EchoCloud:
                 log.info("[echo] %d appliance(s): %s", len(apps or []), "; ".join("%s x%d" % kv for kv in sorted(seen.items()))[:1500])
         if not self.temp_ids:
             return
-        status, js, body = await self._alexa_json("post", "/api/phoenix/state", {"stateRequests": [
-            {"entityId": e, "entityType": "ENTITY"} for e in self.temp_ids.values()]})
-        temps = echo_temps_from(js)
+        # GraphQL getEndpointFeatures (Alexa app identity); the phoenix state call (website identity) when that fails
+        temps: dict[str, float] = {}
+        eps = {e: getattr(self, "endpoint_ids", {}).get(e) for e in self.temp_ids.values()}
+        if all(eps.values()):
+            status, js, body = await self._alexa_json("post", "/nexus/v1/graphql", {
+                "operationName": "getEndpointFeatures", "query": ECHO_GQL_TEMPS,
+                "variables": {"endpointIds": list(eps.values())}})
+            by_ep = echo_gql_temps(js)
+            temps = {e: by_ep[ep] for e, ep in eps.items() if ep in by_ep}
+            if not temps and not getattr(self, "gql_temp_logged", False):
+                self.gql_temp_logged = True
+                err = js.get("errors") if isinstance(js, dict) else None
+                log.info("[echo] temperature (graphql): HTTP %s, none (%s%s)", status,
+                         sorted(js)[:6] if isinstance(js, dict) else repr(body[:60]),
+                         ", error " + str((err or [{}])[0].get("message"))[:160] if isinstance(err, list) else "")
         if not temps:
-            log.info("[echo] temperature state: HTTP %s, none (%s)", status,
-                     sorted(js)[:6] if isinstance(js, dict) else repr(body[:60]))
+            from alexapy import AlexaAPI
+            js = await AlexaAPI.get_entity_state(self.login, entity_ids=list(self.temp_ids.values()))
+            temps = echo_temps_from(js)
+            if not temps and not getattr(self, "px_temp_logged", False):
+                self.px_temp_logged = True
+                log.info("[echo] temperature (phoenix): none (%s)", sorted(js)[:6] if isinstance(js, dict) else type(js).__name__)
+        if temps and not getattr(self, "temp_logged", False):
+            self.temp_logged = True
+            log.info("[echo] temperature read for %d Echo(s)", len(temps))
         for serial, eid in self.temp_ids.items():
             if eid in temps:
                 self._set(serial, {"temperature": temps[eid]})
@@ -1769,13 +1829,13 @@ class EchoCloud:
 
     async def _appliances(self) -> list[dict[str, Any]]:
         """Alexa's smart home appliances (GraphQL; the older phoenix list when that gives none)."""
-        from alexapy.const import GQL_SMARTHOME_QUERY
-        for how, method, path, data in (("graphql", "post", "/nexus/v1/graphql", {"query": GQL_SMARTHOME_QUERY}),
+        for how, method, path, data in (("graphql", "post", "/nexus/v1/graphql", {"query": ECHO_GQL_ENDPOINTS}),
                                         ("phoenix", "get", "/api/phoenix", None)):
             try:
                 status, js, body = await self._alexa_json(method, path, data)
                 apps = echo_appliances_in(js)
                 if apps:
+                    self.endpoint_ids = echo_endpoint_ids(js)
                     return apps
                 err = js.get("errors") if isinstance(js, dict) else None
                 log.info("[echo] %s: HTTP %s, no appliances (%s%s)", how, status,
