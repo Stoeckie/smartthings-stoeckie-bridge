@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-05a"
+VERSION = "2026-12-05b"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -1270,6 +1270,14 @@ def echo_volumes_from(js: Any) -> dict[str, int]:
     return out
 
 
+ECHO_PUSH_KNOWN = {"PUSH_VOLUME_CHANGE", "PUSH_DOPPLER_CONNECTION_CHANGE", "PUSH_AUDIO_PLAYER_STATE",
+                   "PUSH_MEDIA_CHANGE", "PUSH_MEDIA_QUEUE_CHANGE", "PUSH_BLUETOOTH_STATE_CHANGE",
+                   "PUSH_NOTIFICATION_CHANGE", "PUSH_MEDIA_PROGRESS_CHANGE", "PUSH_ACTIVITY", "PUSH_EQUALIZER_STATE_CHANGE",
+                   "PUSH_CONTENT_FOCUS_CHANGE", "PUSH_DEVICE_SETUP_STATE_CHANGE", "PUSH_LIST_ITEM_CHANGE",
+                   "PUSH_LIST_CHANGE", "PUSH_MICROPHONE_STATE", "PUSH_DELETE_DOPPLER_ACTIVITIES",
+                   "PUSH_MEDIA_PREFERENCE_CHANGE", "PUSH_TODO_CHANGE"}
+
+
 def echo_sensors_from(appliances: Any) -> tuple[dict[str, str], dict[str, list[str]]]:
     """Built-in Echo sensors from Alexa's network details: (serial -> entityId of an Echo with a temperature, motion or
     light sensor, serial -> sensor types).
@@ -1603,6 +1611,7 @@ class EchoCloud:
         self.player_due: set[str] = set()
         self.push_ok = False
         self.bg: list[asyncio.Task] = []
+        self.sensor_wake = asyncio.Event()
         self.temp_ids: dict[str, str] = {}  # Echo serial -> Alexa entityId of its built-in temperature sensor
         self.sensors_at = 0.0
 
@@ -1750,6 +1759,16 @@ class EchoCloud:
                 self.player_due.add(serial)
             elif cmd in ("PUSH_BLUETOOTH_STATE_CHANGE", "PUSH_NOTIFICATION_CHANGE"):
                 self.status_wake.set()
+            elif cmd not in ECHO_PUSH_KNOWN:
+                # find out whether Amazon pushes sensor changes (motion): each new kind is logged once (name and the
+                # payload's keys only), and one that looks like a smart home change reads the sensors right away
+                seen = self.__dict__.setdefault("push_seen", set())
+                if cmd not in seen and len(seen) < 50:
+                    seen.add(cmd)
+                    log.info("[echo] push %s (keys %s)", str(cmd)[:60], sorted(pl)[:12] if isinstance(pl, dict) else "-")
+                if any(w in str(cmd).upper() for w in ("SMART_HOME", "SMARTHOME", "ENDPOINT", "SENSOR", "MOTION",
+                                                       "PRESENCE", "OCCUPANCY")):
+                    self.sensor_wake.set()
             # a voice command arrives as activity; Amazon does not always send that one, so other pushes also
             # trigger a (cheap) history check
             if cmd != "PUSH_MEDIA_PROGRESS_CHANGE":
@@ -1890,7 +1909,12 @@ class EchoCloud:
                 except Exception as ex:  # noqa: BLE001
                     log.info("[echo] sensors: %s", safe_err(ex))
             # motion every 30 s (one request for all Echos), otherwise every 5 minutes
-            await asyncio.sleep(30 if getattr(self, "has_motion", False) else 300)
+            self.sensor_wake.clear()
+            try:
+                await asyncio.wait_for(self.sensor_wake.wait(), timeout=30 if getattr(self, "has_motion", False) else 300)
+                await asyncio.sleep(1)
+            except asyncio.TimeoutError:
+                pass
 
     async def _push_loop(self) -> None:
         """Live events from Amazon (volume, playing, voice activity); without it the history is checked every 15 s."""
