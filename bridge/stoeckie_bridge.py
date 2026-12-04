@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-04e"
+VERSION = "2026-12-04f"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -1756,11 +1756,17 @@ class EchoCloud:
         if not getattr(self, "hdr_logged", False):
             self.hdr_logged = True
             log.info("[echo] graphql via alexa.%s, headers %s", lg.url, sorted(hdr))
-        for how, method, path, data in (("graphql", "post", "/nexus/v1/graphql", {"query": GQL_SMARTHOME_QUERY}),
-                                        ("phoenix", "get", "/api/phoenix", None)):
+        mini = {k: v for k, v in hdr.items() if k in ("User-Agent", "csrf", "Accept", "Content-Type", "Accept-Language")}
+        tries = [("graphql", "post", "alexa." + lg.url, "/nexus/v1/graphql", {"query": GQL_SMARTHOME_QUERY}, hdr),
+                 ("graphql-mini", "post", "alexa." + lg.url, "/nexus/v1/graphql", {"query": GQL_SMARTHOME_QUERY}, mini),
+                 ("graphql-www", "post", "www." + lg.url, "/nexus/v1/graphql", {"query": GQL_SMARTHOME_QUERY}, mini),
+                 ("phoenix", "get", "alexa." + lg.url, "/api/phoenix", None, hdr)]
+        if getattr(self, "gql_ok", None):
+            tries = [t for t in tries if t[0] == self.gql_ok]
+        for how, method, host, path, data, h in tries:
             try:
-                url = "https://alexa." + lg.url + path
-                async with getattr(lg.session, method)(url, json=data, headers=hdr, ssl=lg._ssl) as r:
+                url = "https://" + host + path
+                async with getattr(lg.session, method)(url, json=data, headers=h, ssl=lg._ssl) as r:
                     body = await r.text()
                 js = None
                 try:
@@ -1769,6 +1775,9 @@ class EchoCloud:
                     pass
                 apps = echo_appliances_in(js)
                 if apps:
+                    if not getattr(self, "gql_ok", None):
+                        log.info("[echo] appliances via %s", how)
+                    self.gql_ok = how
                     return apps
                 err = js.get("errors") if isinstance(js, dict) else None
                 log.info("[echo] %s: HTTP %s %s, no appliances (keys %s%s)", how, r.status, r.content_type,
