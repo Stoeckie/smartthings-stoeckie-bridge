@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-05d"
+VERSION = "2026-12-05e"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -1853,6 +1853,30 @@ class EchoCloud:
                 log.info("[echo] sensors (graphql): HTTP %s, none (%s%s)", status,
                          sorted(js)[:6] if isinstance(js, dict) else repr(body[:60]),
                          ", error " + str((err or [{}])[0].get("message"))[:160] if isinstance(err, list) else "")
+        if all(eps.values()) and not getattr(self, "motion_probed", False):
+            # is motion detection on (Alexa app setting)? Logged once per Echo
+            self.motion_probed = True
+            q = ("query getEndpointFeatures($endpointIds: [String]!) { listEndpoints(listEndpointsInput: { latencyTolerance:"
+                 " LOW, endpointIds: $endpointIds, includeHouseholdDevices: true }) { endpoints { endpointId: id features {"
+                 " name properties { __typename ... on EnablementState { enablementStateValue }"
+                 " ... on DetectionState { detectionStateValue timeOfSample timeOfLastChange } } } } } }")
+            try:
+                status, js, body = await self._alexa_json("post", "/nexus/v1/graphql", {
+                    "operationName": "getEndpointFeatures", "query": q, "variables": {"endpointIds": list(eps.values())}})
+                names = {ep: (self.devs.get(sr) or {}).get("accountName") or sr[-4:]
+                         for sr, e in self.temp_ids.items() for ep in [eps.get(e)] if ep}
+                rows = ((((js or {}).get("data") or {}).get("listEndpoints") or {}).get("endpoints") or []) if isinstance(js, dict) else []
+                for row in rows:
+                    for f in row.get("features") or []:
+                        if f.get("name") == "motionSensor":
+                            log.info("[echo] motion %s: %s", names.get(row.get("endpointId"), "?"), "; ".join(
+                                json.dumps({k: v for k, v in p.items() if k != "__typename"}) for p in f.get("properties") or []
+                                if p.get("__typename") in ("EnablementState", "DetectionState"))[:300])
+                err = js.get("errors") if isinstance(js, dict) else None
+                if err:
+                    log.info("[echo] motion probe: %s", str((err or [{}])[0].get("message"))[:200])
+            except Exception as ex:  # noqa: BLE001
+                log.info("[echo] motion probe: %s", safe_err(ex))
         if not getattr(self, "phoenix_probed", False):
             # the light sensor is not in GraphQL: see once what the older state call gives (namespaces only)
             self.phoenix_probed = True
