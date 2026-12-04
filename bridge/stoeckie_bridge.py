@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-05e"
+VERSION = "2026-12-05f"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -1730,6 +1730,19 @@ class EchoCloud:
                 self._set(serial, st)
         for serial in list(self.devs):
             await self._fetch_player(serial)
+        if not getattr(self, "locales_logged", False):
+            # the language of each Echo (a skill only answers on Echos with one of its languages); once per start
+            self.locales_logged = True
+            try:
+                from alexapy.helpers import get_json_value
+                r = await AlexaAPI._static_request("get", self.login, "/api/device-preferences")
+                js, *_ = await get_json_value(r, None, dict)
+                loc = {str(p.get("deviceSerialNumber")): p.get("locale") for p in (js or {}).get("devicePreferences") or []
+                       if isinstance(p, dict)}
+                log.info("[echo] languages: %s", ", ".join("%s %s" % ((self.devs.get(s) or {}).get("accountName") or s[-4:], l)
+                                                          for s, l in sorted(loc.items()) if s in self.devs))
+            except Exception as ex:  # noqa: BLE001
+                log.info("[echo] languages: %s", safe_err(ex))
 
     async def _fetch_player(self, serial: str) -> None:
         from alexapy import AlexaAPI
