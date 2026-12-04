@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-05b"
+VERSION = "2026-12-05c"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -1368,13 +1368,16 @@ def echo_gql_values(js: Any) -> dict[str, dict[str, Any]]:
 
 
 def echo_gql_features(js: Any) -> list[str]:
-    """'feature: types' of the first endpoint, to see what Alexa offers (no names or ids)."""
+    """'feature: types' of all endpoints (each kind once), to see what Alexa offers (no names or ids)."""
     rows = ((((js or {}).get("data") or {}).get("listEndpoints") or {}).get("endpoints") or []) if isinstance(js, dict) else []
-    out = []
-    for f in (rows[0].get("features") or []) if rows and isinstance(rows[0], dict) else []:
-        if isinstance(f, dict):
-            out.append("%s:%s" % (f.get("name"), "/".join(str(p.get("__typename")) for p in f.get("properties") or []
-                                                           if isinstance(p, dict))))
+    out: list[str] = []
+    for row in rows if isinstance(rows, list) else []:
+        for f in (row.get("features") or []) if isinstance(row, dict) else []:
+            if isinstance(f, dict):
+                k = "%s:%s" % (f.get("name"), "/".join(str(p.get("__typename")) for p in f.get("properties") or []
+                                                      if isinstance(p, dict)))
+                if k not in out:
+                    out.append(k)
     return out
 
 
