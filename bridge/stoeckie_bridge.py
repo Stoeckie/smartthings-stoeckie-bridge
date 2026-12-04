@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-04f"
+VERSION = "2026-12-04g"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -1719,7 +1719,6 @@ class EchoCloud:
 
     async def _fetch_sensors(self) -> None:
         """Built-in temperature sensors (Echo 4th gen, Dot 5th gen and newer). The list every 6 hours, values each run."""
-        from alexapy import AlexaAPI
         if time.time() - self.sensors_at > 6 * 3600:
             apps = await self._appliances()
             self.temp_ids, kinds = echo_sensors_from(apps)
@@ -1738,50 +1737,49 @@ class EchoCloud:
                 log.info("[echo] %d appliance(s): %s", len(apps or []), "; ".join("%s x%d" % kv for kv in sorted(seen.items()))[:1500])
         if not self.temp_ids:
             return
-        js = await AlexaAPI.get_entity_state(self.login, entity_ids=list(self.temp_ids.values()))
+        status, js, body = await self._alexa_json("post", "/api/phoenix/state", {"stateRequests": [
+            {"entityId": e, "entityType": "ENTITY"} for e in self.temp_ids.values()]})
         temps = echo_temps_from(js)
+        if not temps:
+            log.info("[echo] temperature state: HTTP %s, none (%s)", status,
+                     sorted(js)[:6] if isinstance(js, dict) else repr(body[:60]))
         for serial, eid in self.temp_ids.items():
             if eid in temps:
                 self._set(serial, {"temperature": temps[eid]})
 
-    async def _appliances(self) -> list[dict[str, Any]]:
-        """Alexa's smart home appliances: GraphQL first, the older phoenix list when that gives none."""
-        from alexapy.const import GQL_SMARTHOME_QUERY
+    # Amazon answers the smart home GraphQL and state calls only to the Alexa app's identity (403 with the website
+    # one); the same user agent as alexapy 1.38+ (RequestProfile.WEB_API).
+    ALEXA_APP_UA = "AppleWebKit PitanguiBridge/2.2.785556.0-[HARDWARE=iPhone19_7][SOFTWARE=27.2.1][DEVICE=iPhone]"
+
+    async def _alexa_json(self, method: str, path: str, data: Any = None) -> tuple[int, Any, str]:
         lg = self.login
         hdr = lg._headers.copy()
         csrf = next((c.value for c in lg.session.cookie_jar if c.key == "csrf"), None)
         if csrf and "csrf" not in hdr:
             hdr["csrf"] = csrf
-        hdr.update({"Accept": "application/json", "Content-Type": "application/json; charset=utf-8"})
-        if not getattr(self, "hdr_logged", False):
-            self.hdr_logged = True
-            log.info("[echo] graphql via alexa.%s, headers %s", lg.url, sorted(hdr))
-        mini = {k: v for k, v in hdr.items() if k in ("User-Agent", "csrf", "Accept", "Content-Type", "Accept-Language")}
-        tries = [("graphql", "post", "alexa." + lg.url, "/nexus/v1/graphql", {"query": GQL_SMARTHOME_QUERY}, hdr),
-                 ("graphql-mini", "post", "alexa." + lg.url, "/nexus/v1/graphql", {"query": GQL_SMARTHOME_QUERY}, mini),
-                 ("graphql-www", "post", "www." + lg.url, "/nexus/v1/graphql", {"query": GQL_SMARTHOME_QUERY}, mini),
-                 ("phoenix", "get", "alexa." + lg.url, "/api/phoenix", None, hdr)]
-        if getattr(self, "gql_ok", None):
-            tries = [t for t in tries if t[0] == self.gql_ok]
-        for how, method, host, path, data, h in tries:
+        hdr.update({"User-Agent": self.ALEXA_APP_UA, "Accept": "application/json",
+                    "Content-Type": "application/json; charset=utf-8"})
+        async with getattr(lg.session, method)("https://alexa." + lg.url + path, json=data, headers=hdr,
+                                               ssl=lg._ssl, timeout=aiohttp.ClientTimeout(total=30)) as r:
+            body = await r.text()
+        try:
+            return r.status, json.loads(body), body
+        except ValueError:
+            return r.status, None, body
+
+    async def _appliances(self) -> list[dict[str, Any]]:
+        """Alexa's smart home appliances (GraphQL; the older phoenix list when that gives none)."""
+        from alexapy.const import GQL_SMARTHOME_QUERY
+        for how, method, path, data in (("graphql", "post", "/nexus/v1/graphql", {"query": GQL_SMARTHOME_QUERY}),
+                                        ("phoenix", "get", "/api/phoenix", None)):
             try:
-                url = "https://" + host + path
-                async with getattr(lg.session, method)(url, json=data, headers=h, ssl=lg._ssl) as r:
-                    body = await r.text()
-                js = None
-                try:
-                    js = json.loads(body)
-                except ValueError:
-                    pass
+                status, js, body = await self._alexa_json(method, path, data)
                 apps = echo_appliances_in(js)
                 if apps:
-                    if not getattr(self, "gql_ok", None):
-                        log.info("[echo] appliances via %s", how)
-                    self.gql_ok = how
                     return apps
                 err = js.get("errors") if isinstance(js, dict) else None
-                log.info("[echo] %s: HTTP %s %s, no appliances (keys %s%s)", how, r.status, r.content_type,
-                         sorted(js)[:8] if isinstance(js, dict) else repr(body[:80]),
+                log.info("[echo] %s: HTTP %s, no appliances (%s%s)", how, status,
+                         sorted(js)[:8] if isinstance(js, dict) else repr(body[:60]),
                          ", error " + str((err or [{}])[0].get("message"))[:160] if isinstance(err, list) else "")
             except Exception as ex:  # noqa: BLE001
                 log.info("[echo] %s: %s", how, safe_err(ex))
