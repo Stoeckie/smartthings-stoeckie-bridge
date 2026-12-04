@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-04j"
+VERSION = "2026-12-05a"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -1271,7 +1271,8 @@ def echo_volumes_from(js: Any) -> dict[str, int]:
 
 
 def echo_sensors_from(appliances: Any) -> tuple[dict[str, str], dict[str, list[str]]]:
-    """Built-in Echo sensors from Alexa's network details: (serial -> temperature entityId, serial -> sensor types).
+    """Built-in Echo sensors from Alexa's network details: (serial -> entityId of an Echo with a temperature, motion or
+    light sensor, serial -> sensor types).
     Only Amazon's own appliances that name the Echo serial in alexaDeviceIdentifierList."""
     temp: dict[str, str] = {}
     kinds: dict[str, list[str]] = {}
@@ -1288,7 +1289,8 @@ def echo_sensors_from(appliances: Any) -> tuple[dict[str, str], dict[str, list[s
             for t in types + [i for i in ifaces if i not in ("Alexa", "Alexa.EndpointHealth")]:
                 if t not in k:
                     k.append(t)
-            if a.get("entityId") and ("TEMPERATURE_SENSOR" in types or "Alexa.TemperatureSensor" in ifaces):
+            if a.get("entityId") and ("TEMPERATURE_SENSOR" in types or "Alexa.TemperatureSensor" in ifaces
+                                      or "Alexa.MotionSensor" in ifaces or "Alexa.LightSensor" in ifaces):
                 temp[serial] = str(a["entityId"])
     return temp, kinds
 
@@ -1321,7 +1323,8 @@ ECHO_GQL_ENDPOINTS = """query CustomerSmartHome { endpoints(endpointsQueryParams
  alexaDeviceIdentifierList } } } }"""
 ECHO_GQL_TEMPS = """query getEndpointFeatures($endpointIds: [String]!) { listEndpoints(listEndpointsInput: {
  latencyTolerance: LOW, endpointIds: $endpointIds, includeHouseholdDevices: true }) { endpoints { endpointId: id
- features { name properties { __typename ... on TemperatureSensor { value { value scale } } } } } } }"""
+ features { name properties { __typename ... on TemperatureSensor { value { value scale } }
+ ... on DetectionState { detectionStateValue } } } } } }"""
 
 
 def echo_endpoint_ids(js: Any) -> dict[str, str]:
@@ -1333,6 +1336,37 @@ def echo_endpoint_ids(js: Any) -> dict[str, str]:
             e = it["legacyAppliance"].get("entityId")
             if e:
                 out[str(e)] = str(it["id"])
+    return out
+
+
+def echo_gql_values(js: Any) -> dict[str, dict[str, Any]]:
+    """endpoint id -> {"temperature": °C, "motion": "active"/"inactive"} from the getEndpointFeatures answer."""
+    out: dict[str, dict[str, Any]] = {}
+    rows = ((((js or {}).get("data") or {}).get("listEndpoints") or {}).get("endpoints") or []) if isinstance(js, dict) else []
+    for row in rows:
+        try:
+            ep = str(row["endpointId"])
+            for f in row.get("features") or []:
+                for p in f.get("properties") or []:
+                    if p.get("__typename") == "DetectionState" and f.get("name") == "motionSensor":
+                        v = str(p.get("detectionStateValue") or "").upper()
+                        if v in ("DETECTED", "NOT_DETECTED"):
+                            out.setdefault(ep, {})["motion"] = "active" if v == "DETECTED" else "inactive"
+        except (TypeError, ValueError, AttributeError, KeyError):
+            continue
+    for ep, t in echo_gql_temps(js).items():
+        out.setdefault(ep, {})["temperature"] = t
+    return out
+
+
+def echo_gql_features(js: Any) -> list[str]:
+    """'feature: types' of the first endpoint, to see what Alexa offers (no names or ids)."""
+    rows = ((((js or {}).get("data") or {}).get("listEndpoints") or {}).get("endpoints") or []) if isinstance(js, dict) else []
+    out = []
+    for f in (rows[0].get("features") or []) if rows and isinstance(rows[0], dict) else []:
+        if isinstance(f, dict):
+            out.append("%s:%s" % (f.get("name"), "/".join(str(p.get("__typename")) for p in f.get("properties") or []
+                                                           if isinstance(p, dict))))
     return out
 
 
@@ -1778,34 +1812,37 @@ class EchoCloud:
                 log.info("[echo] %d appliance(s): %s", len(apps or []), "; ".join("%s x%d" % kv for kv in sorted(seen.items()))[:1500])
         if not self.temp_ids:
             return
-        # GraphQL getEndpointFeatures (Alexa app identity); the phoenix state call (website identity) when that fails
-        temps: dict[str, float] = {}
+        # GraphQL getEndpointFeatures (Alexa app identity); for temperature the phoenix state call (website identity)
+        # when that fails
+        vals: dict[str, dict[str, Any]] = {}
         eps = {e: getattr(self, "endpoint_ids", {}).get(e) for e in self.temp_ids.values()}
         if all(eps.values()):
             status, js, body = await self._alexa_json("post", "/nexus/v1/graphql", {
                 "operationName": "getEndpointFeatures", "query": ECHO_GQL_TEMPS,
                 "variables": {"endpointIds": list(eps.values())}})
-            by_ep = echo_gql_temps(js)
-            temps = {e: by_ep[ep] for e, ep in eps.items() if ep in by_ep}
-            if not temps and not getattr(self, "gql_temp_logged", False):
+            by_ep = echo_gql_values(js)
+            vals = {e: by_ep[ep] for e, ep in eps.items() if ep in by_ep}
+            if not getattr(self, "features_logged", False):
+                self.features_logged = True
+                log.info("[echo] features: %s", ", ".join(echo_gql_features(js))[:1200])
+            if not vals and not getattr(self, "gql_temp_logged", False):
                 self.gql_temp_logged = True
                 err = js.get("errors") if isinstance(js, dict) else None
-                log.info("[echo] temperature (graphql): HTTP %s, none (%s%s)", status,
+                log.info("[echo] sensors (graphql): HTTP %s, none (%s%s)", status,
                          sorted(js)[:6] if isinstance(js, dict) else repr(body[:60]),
                          ", error " + str((err or [{}])[0].get("message"))[:160] if isinstance(err, list) else "")
-        if not temps:
+        if not vals:
             from alexapy import AlexaAPI
             js = await AlexaAPI.get_entity_state(self.login, entity_ids=list(self.temp_ids.values()))
-            temps = echo_temps_from(js)
-            if not temps and not getattr(self, "px_temp_logged", False):
-                self.px_temp_logged = True
-                log.info("[echo] temperature (phoenix): none (%s)", sorted(js)[:6] if isinstance(js, dict) else type(js).__name__)
-        if temps and not getattr(self, "temp_logged", False):
+            vals = {e: {"temperature": t} for e, t in echo_temps_from(js).items()}
+        if vals and not getattr(self, "temp_logged", False):
             self.temp_logged = True
-            log.info("[echo] temperature read for %d Echo(s)", len(temps))
+            log.info("[echo] sensor values for %d Echo(s): %s", len(vals),
+                     ", ".join(sorted({k for v in vals.values() for k in v})))
+        self.has_motion = any("motion" in v for v in vals.values())
         for serial, eid in self.temp_ids.items():
-            if eid in temps:
-                self._set(serial, {"temperature": temps[eid]})
+            if eid in vals:
+                self._set(serial, vals[eid])
 
     # Amazon answers the smart home GraphQL and state calls only to the Alexa app's identity (403 with the website
     # one); the same user agent as alexapy 1.38+ (RequestProfile.WEB_API).
@@ -1852,7 +1889,8 @@ class EchoCloud:
                     await self._fetch_sensors()
                 except Exception as ex:  # noqa: BLE001
                     log.info("[echo] sensors: %s", safe_err(ex))
-            await asyncio.sleep(300)
+            # motion every 30 s (one request for all Echos), otherwise every 5 minutes
+            await asyncio.sleep(30 if getattr(self, "has_motion", False) else 300)
 
     async def _push_loop(self) -> None:
         """Live events from Amazon (volume, playing, voice activity); without it the history is checked every 15 s."""
@@ -6196,7 +6234,7 @@ async def demo_devices() -> None:
     await demo_car("refresh", None)
     echo = {"volume": 30, "said": [], "dnd": "off", "playback": "stopped", "nowPlaying": "", "bluetooth": "none",
             "nextAlarm": "07:00", "timer": "none", "lastCommand": "what time is it",
-            "lastCommandTime": "2026-11-11T07:00:00Z", "temperature": 20.5}
+            "lastCommandTime": "2026-11-11T07:00:00Z", "temperature": 20.5, "motion": "inactive"}
 
     async def demo_echo(cmd, value):
         if cmd == "volume":

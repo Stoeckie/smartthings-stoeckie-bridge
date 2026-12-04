@@ -604,7 +604,7 @@ def test_echo_flow(bridge):
     paths = {str(e["path"]) for e in evs}
     assert "cap.mediaPlayback.playbackStatus.paused" in paths  # do not disturb was shown at the command already
     # built-in temperature sensor: profile -t and the temperature
-    assert lua.eval("ECHO.new_profile") == "stoeckie-echo-t"
+    assert lua.eval("ECHO.new_profile") == "stoeckie-echo-tm"
     lua.execute('ECHO.events = {}; DRIVER.capability_handlers.refresh.refresh(DRIVER_OBJ, PARENT); DRIVER.capability_handlers.refresh.refresh(DRIVER_OBJ, PARENT)')
 
 

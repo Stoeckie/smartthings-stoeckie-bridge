@@ -313,3 +313,14 @@ def test_gql_temps():
         {"name": "other", "properties": [{"__typename": "Power"}]}]}]}}}
     assert sb.echo_gql_temps(js) == {"amzn1.ep.1": 19.8}
     assert sb.echo_gql_temps(None) == {}
+
+
+def test_gql_motion():
+    js = {"data": {"listEndpoints": {"endpoints": [{"endpointId": "ep1", "features": [
+        {"name": "motionSensor", "properties": [{"__typename": "DetectionState", "detectionStateValue": "DETECTED"}]},
+        {"name": "contactSensor", "properties": [{"__typename": "DetectionState", "detectionStateValue": "DETECTED"}]},
+        {"name": "temperatureSensor", "properties": [{"__typename": "TemperatureSensor", "value": {"value": 20, "scale": "CELSIUS"}}]}]},
+        {"endpointId": "ep2", "features": [
+        {"name": "motionSensor", "properties": [{"__typename": "DetectionState", "detectionStateValue": "NOT_DETECTED"}]}]}]}}}
+    assert sb.echo_gql_values(js) == {"ep1": {"motion": "active", "temperature": 20.0}, "ep2": {"motion": "inactive"}}
+    assert sb.echo_gql_features(js)[0] == "motionSensor:DetectionState"

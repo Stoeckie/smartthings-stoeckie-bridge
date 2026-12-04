@@ -1,0 +1,22 @@
+name: stoeckie-echo-l
+components:
+  - id: main
+    capabilities:
+      - id: silvervalley08660.alexaVoice
+        version: 1
+      - id: silvervalley08660.alexaControl
+        version: 1
+      - id: mediaPlayback
+        version: 1
+      - id: mediaTrackControl
+        version: 1
+      - id: audioVolume
+        version: 1
+      - id: speechSynthesis
+        version: 1
+      - id: illuminanceMeasurement
+        version: 1
+      - id: refresh
+        version: 1
+    categories:
+      - name: Speaker

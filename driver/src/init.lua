@@ -92,7 +92,7 @@ local cosock = require "cosock"
 local api = require "bridge_api"
 local sha = require "sha512"
 
-local BUILD = "2026-12-04b"
+local BUILD = "2026-12-05a"
 local FAST_POLL_SECS = 2
 local FAST_POLL_FOR = 40
 local SCAN_CONCURRENCY = 16
@@ -930,17 +930,25 @@ end
 
 -- Amazon Echo (through the bridge: Alexa web API). The bridge only knows the volume set from SmartThings.
 local function emit_echo(dev, s)
-  -- built-in temperature sensor (Echo 4th gen, Dot 5th gen and newer): profile -t once the bridge sends one
-  if tonumber(s.temperature) then
-    if not dev:get_field("echoTemp") then
-      dev:set_field("echoTemp", true, { persist = true })
-      sync_profile(dev)
-    end
-    -- only once the new profile is there: an event for a capability the device lacks is dropped by the hub
-    -- without an error, and the cache would then hold the value back until it changes
-    if dev:supports_capability(capabilities.temperatureMeasurement) then
-      try_emit(dev, function() return capabilities.temperatureMeasurement.temperature({ value = tonumber(s.temperature), unit = "C" }) end)
-    end
+  -- built-in sensors (Echo 4th gen, Dot 5th gen and newer): temperature, motion (ultrasound), light. The profile gets
+  -- a suffix per sensor once the bridge sends a value (-t, -m, -l in that order, e.g. -tml).
+  local flags = { echoTemp = tonumber(s.temperature) ~= nil, echoMotion = s.motion == "active" or s.motion == "inactive",
+                  echoLux = tonumber(s.illuminance) ~= nil }
+  local more = false
+  for k, v in pairs(flags) do
+    if v and not dev:get_field(k) then dev:set_field(k, true, { persist = true }); more = true end
+  end
+  if more then sync_profile(dev) end
+  -- only once the new profile is there: an event for a capability the device lacks is dropped by the hub
+  -- without an error, and the cache would then hold the value back until it changes
+  if flags.echoTemp and dev:supports_capability(capabilities.temperatureMeasurement) then
+    try_emit(dev, function() return capabilities.temperatureMeasurement.temperature({ value = tonumber(s.temperature), unit = "C" }) end)
+  end
+  if flags.echoMotion and dev:supports_capability(capabilities.motionSensor) then
+    try_emit(dev, function() return capabilities.motionSensor.motion[s.motion]() end)
+  end
+  if flags.echoLux and dev:supports_capability(capabilities.illuminanceMeasurement) then
+    try_emit(dev, function() return capabilities.illuminanceMeasurement.illuminance({ value = math.floor(tonumber(s.illuminance) + 0.5), unit = "lux" }) end)
   end
   if tonumber(s.volume) then
     try_emit(dev, function() return capabilities.audioVolume.volume({ value = math.floor(s.volume), unit = "%" }) end)
@@ -1019,7 +1027,11 @@ local function child_profile(key, device)
   -- switch makes app 1.8.54 load the device again (its tile did not open, 2026-11-20)
   -- the dryer keeps its first profile (tests 2026-11-19 with -v2 to -v4 did not make app 1.8.54 open the tile)
   if key:match("^aeg%-") or key == "demo-dryer" then return PROFILE.dryer end
-  if key:match("^echo%-") or key == "demo-echo" then return PROFILE.echo .. (device:get_field("echoTemp") and "-t" or "") end
+  if key:match("^echo%-") or key == "demo-echo" then
+    local suf = (device:get_field("echoTemp") and "t" or "") .. (device:get_field("echoMotion") and "m" or "")
+      .. (device:get_field("echoLux") and "l" or "")
+    return PROFILE.echo .. (suf ~= "" and "-" .. suf or "")
+  end
   if key:match("^unifi%-") or key == "demo-netswitch" then return PROFILE.net_switch end
   if key:match("^choice%-") or key == "demo-choice" then return PROFILE.choice end
   if key:match("^samsung%-") or key == "demo-washer" then return PROFILE.washer end
@@ -1042,7 +1054,13 @@ local function profile_markers(want)
     return m
   end
   if want == PROFILE.washer then return { washerProg } end
-  if want == PROFILE.echo .. "-t" then return { capabilities.temperatureMeasurement } end
+  if want:sub(1, #PROFILE.echo + 1) == PROFILE.echo .. "-" then
+    local suf, m = want:sub(#PROFILE.echo + 2), {}
+    if suf:find("t", 1, true) then m[#m + 1] = capabilities.temperatureMeasurement end
+    if suf:find("m", 1, true) then m[#m + 1] = capabilities.motionSensor end
+    if suf:find("l", 1, true) then m[#m + 1] = capabilities.illuminanceMeasurement end
+    return m
+  end
   -- -v2: dew point components, -v3: wind component
   if want:sub(1, #PROFILE.rainradar) == PROFILE.rainradar then return { windKmh or capabilities.temperatureMeasurement } end
   if want == PROFILE.dishwasher then return { hcProg } end
