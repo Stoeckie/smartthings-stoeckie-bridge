@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-05c"
+VERSION = "2026-12-05d"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -1853,6 +1853,20 @@ class EchoCloud:
                 log.info("[echo] sensors (graphql): HTTP %s, none (%s%s)", status,
                          sorted(js)[:6] if isinstance(js, dict) else repr(body[:60]),
                          ", error " + str((err or [{}])[0].get("message"))[:160] if isinstance(err, list) else "")
+        if not getattr(self, "phoenix_probed", False):
+            # the light sensor is not in GraphQL: see once what the older state call gives (namespaces only)
+            self.phoenix_probed = True
+            try:
+                from alexapy import AlexaAPI
+                js = await AlexaAPI.get_entity_state(self.login, entity_ids=list(self.temp_ids.values()))
+                ns = set()
+                for st in (js or {}).get("deviceStates") or [] if isinstance(js, dict) else []:
+                    for c in st.get("capabilityStates") or []:
+                        c = json.loads(c) if isinstance(c, str) else c
+                        ns.add("%s.%s" % (c.get("namespace"), c.get("name")))
+                log.info("[echo] phoenix state: %s", ", ".join(sorted(ns)) or (sorted(js)[:6] if isinstance(js, dict) else type(js).__name__))
+            except Exception as ex:  # noqa: BLE001
+                log.info("[echo] phoenix state: %s", safe_err(ex))
         if not vals:
             from alexapy import AlexaAPI
             js = await AlexaAPI.get_entity_state(self.login, entity_ids=list(self.temp_ids.values()))
