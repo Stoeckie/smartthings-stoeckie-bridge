@@ -92,7 +92,7 @@ local cosock = require "cosock"
 local api = require "bridge_api"
 local sha = require "sha512"
 
-local BUILD = "2026-12-04a"
+local BUILD = "2026-12-04b"
 local FAST_POLL_SECS = 2
 local FAST_POLL_FOR = 40
 local SCAN_CONCURRENCY = 16
@@ -936,7 +936,11 @@ local function emit_echo(dev, s)
       dev:set_field("echoTemp", true, { persist = true })
       sync_profile(dev)
     end
-    try_emit(dev, function() return capabilities.temperatureMeasurement.temperature({ value = tonumber(s.temperature), unit = "C" }) end)
+    -- only once the new profile is there: an event for a capability the device lacks is dropped by the hub
+    -- without an error, and the cache would then hold the value back until it changes
+    if dev:supports_capability(capabilities.temperatureMeasurement) then
+      try_emit(dev, function() return capabilities.temperatureMeasurement.temperature({ value = tonumber(s.temperature), unit = "C" }) end)
+    end
   end
   if tonumber(s.volume) then
     try_emit(dev, function() return capabilities.audioVolume.volume({ value = math.floor(s.volume), unit = "%" }) end)
