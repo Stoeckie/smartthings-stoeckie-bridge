@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-04a"
+VERSION = "2026-12-04b"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -1705,6 +1705,14 @@ class EchoCloud:
                 d = self.devs.get(serial) or {}
                 log.info("[echo] sensors %s: %s", d.get("accountName") or serial[-4:], ", ".join(k) or "none")
             log.info("[echo] temperature sensor in %d Echo(s)", len(self.temp_ids))
+            if not self.temp_ids:  # what Alexa does report (types and makers only, no names or ids)
+                seen: dict[str, int] = {}
+                for a in apps if isinstance(apps, list) else []:
+                    if isinstance(a, dict):
+                        k = "%s/%s/%s" % (a.get("manufacturerName"), ",".join(map(str, a.get("applianceTypes") or [])),
+                                          "dms" if a.get("alexaDeviceIdentifierList") else "-")
+                        seen[k] = seen.get(k, 0) + 1
+                log.info("[echo] %d appliance(s): %s", len(apps or []), "; ".join("%s x%d" % kv for kv in sorted(seen.items()))[:1500])
         if not self.temp_ids:
             return
         js = await AlexaAPI.get_entity_state(self.login, entity_ids=list(self.temp_ids.values()))
