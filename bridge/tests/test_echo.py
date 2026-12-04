@@ -268,7 +268,7 @@ def test_history_waits_without_csrf_token(monkeypatch):
 
 def test_sensors():
     apps = [
-        {"manufacturerName": "Amazon", "applianceTypes": ["TEMPERATURE_SENSOR"], "entityId": "e-kitchen",
+        {"manufacturerName": "Amazon Inc.", "applianceTypes": ["TEMPERATURE_SENSOR"], "entityId": "e-kitchen",
          "alexaDeviceIdentifierList": [{"dmsDeviceSerialNumber": "G0001", "dmsDeviceTypeId": "X"}],
          "capabilities": [{"interfaceName": "Alexa.TemperatureSensor"}, {"interfaceName": "Alexa.EndpointHealth"}]},
         {"manufacturerName": "Amazon", "applianceTypes": ["ALEXA_VOICE_ENABLED"], "entityId": "e-show",
