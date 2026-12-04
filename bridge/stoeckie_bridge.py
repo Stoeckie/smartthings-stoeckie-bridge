@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-04d"
+VERSION = "2026-12-04e"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -1748,11 +1748,19 @@ class EchoCloud:
         """Alexa's smart home appliances: GraphQL first, the older phoenix list when that gives none."""
         from alexapy.const import GQL_SMARTHOME_QUERY
         lg = self.login
+        hdr = lg._headers.copy()
+        csrf = next((c.value for c in lg.session.cookie_jar if c.key == "csrf"), None)
+        if csrf and "csrf" not in hdr:
+            hdr["csrf"] = csrf
+        hdr.update({"Accept": "application/json", "Content-Type": "application/json; charset=utf-8"})
+        if not getattr(self, "hdr_logged", False):
+            self.hdr_logged = True
+            log.info("[echo] graphql via alexa.%s, headers %s", lg.url, sorted(hdr))
         for how, method, path, data in (("graphql", "post", "/nexus/v1/graphql", {"query": GQL_SMARTHOME_QUERY}),
                                         ("phoenix", "get", "/api/phoenix", None)):
             try:
                 url = "https://alexa." + lg.url + path
-                async with getattr(lg.session, method)(url, json=data, headers=lg._headers.copy(), ssl=lg._ssl) as r:
+                async with getattr(lg.session, method)(url, json=data, headers=hdr, ssl=lg._ssl) as r:
                     body = await r.text()
                 js = None
                 try:
