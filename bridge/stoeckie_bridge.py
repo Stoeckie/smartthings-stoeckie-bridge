@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-05g"
+VERSION = "2026-12-05h"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -1891,28 +1891,9 @@ class EchoCloud:
             except Exception as ex:  # noqa: BLE001
                 log.info("[echo] motion probe: %s", safe_err(ex))
         if all(eps.values()) and not getattr(self, "ops_probed", False):
-            # which operations the motion feature takes (to switch motion detection on); field names only
+            # switch motion detection on (DS 05-12: "Ja zet aan"); field names and answer codes only in the log
             self.ops_probed = True
-            for how, q, var in (
-                    ("type Feature", '{ __type(name: "Feature") { fields { name } } }', None),
-                    ("type EnablementState", '{ __type(name: "EnablementState") { fields { name } } }', None),
-                    ("operations", "query getEndpointFeatures($endpointIds: [String]!) { listEndpoints(listEndpointsInput:"
-                     " { latencyTolerance: LOW, endpointIds: $endpointIds, includeHouseholdDevices: true }) { endpoints {"
-                     " features { name operations { name } } } } }", {"endpointIds": list(eps.values())[:1]})):
-                try:
-                    data: dict[str, Any] = {"query": q}
-                    if var:
-                        data["variables"] = var
-                    status, js, body = await self._alexa_json("post", "/nexus/v1/graphql", data)
-                    err = js.get("errors") if isinstance(js, dict) else None
-                    d = (js or {}).get("data") if isinstance(js, dict) else None
-                    if how == "operations" and isinstance(d, dict):
-                        rows = ((d.get("listEndpoints") or {}).get("endpoints") or [])
-                        d = [f for r in rows for f in r.get("features") or [] if f.get("name") == "motionSensor"]
-                    log.info("[echo] probe %s: HTTP %s %s%s", how, status, json.dumps(d)[:600],
-                             " error " + str((err or [{}])[0].get("message"))[:200] if err else "")
-                except Exception as ex:  # noqa: BLE001
-                    log.info("[echo] probe %s: %s", how, safe_err(ex))
+            await self._motion_enable(eps)
         if not getattr(self, "phoenix_probed", False):
             # the light sensor is not in GraphQL: see once what the older state call gives (namespaces only)
             self.phoenix_probed = True
@@ -1939,6 +1920,37 @@ class EchoCloud:
         for serial, eid in self.temp_ids.items():
             if eid in vals:
                 self._set(serial, vals[eid])
+
+    async def _motion_enable(self, eps: dict[str, Any]) -> None:
+        mut = ("mutation setEndpointFeatures($setEndpointFeaturesInput: SetEndpointFeaturesInput!) { setEndpointFeatures("
+               "setEndpointFeaturesInput: $setEndpointFeaturesInput) { featureControlResponses { endpointId featureName"
+               " featureOperationName code } errors { code message } } }")
+        motion_eps = [ep for e, ep in eps.items() if ep and e in getattr(self, "motion_entities", set())] or \
+            [ep for ep in eps.values() if ep]
+        for how, q in (("FeatureControlRequest", '{ __type(name: "FeatureControlRequest") { inputFields { name type { name kind ofType { name } } } } }'),
+                       ("FeatureOperation", '{ __type(name: "FeatureOperation") { fields { name } } }')):
+            try:
+                status, js, body = await self._alexa_json("post", "/nexus/v1/graphql", {"query": q})
+                log.info("[echo] probe %s: HTTP %s %s", how, status, json.dumps((js or {}).get("data") if isinstance(js, dict) else body[:80])[:500])
+            except Exception as ex:  # noqa: BLE001
+                log.info("[echo] probe %s: %s", how, safe_err(ex))
+        for op in ("enable", "turnOn", "setEnablementState"):
+            reqs = [{"endpointId": ep, "featureName": "motionSensor", "featureOperationName": op} for ep in motion_eps]
+            if op == "setEnablementState":
+                for r in reqs:
+                    r["payload"] = {"enablementState": "ENABLED"}
+            try:
+                status, js, body = await self._alexa_json("post", "/nexus/v1/graphql", {
+                    "operationName": "setEndpointFeatures", "query": mut,
+                    "variables": {"setEndpointFeaturesInput": {"featureControlRequests": reqs}}})
+                d = (((js or {}).get("data") or {}).get("setEndpointFeatures") or {}) if isinstance(js, dict) else {}
+                codes = [r.get("code") for r in d.get("featureControlResponses") or []]
+                errs = [str(e.get("code") or e.get("message"))[:80] for e in (d.get("errors") or []) + ((js or {}).get("errors") or [] if isinstance(js, dict) else [])]
+                log.info("[echo] motion on (%s): HTTP %s, codes %s, errors %s", op, status, codes, errs[:3])
+                if codes and all(str(c).upper() in ("SUCCESS", "OK", "200") for c in codes):
+                    return
+            except Exception as ex:  # noqa: BLE001
+                log.info("[echo] motion on (%s): %s", op, safe_err(ex))
 
     # Amazon answers the smart home GraphQL and state calls only to the Alexa app's identity (403 with the website
     # one); the same user agent as alexapy 1.38+ (RequestProfile.WEB_API).
