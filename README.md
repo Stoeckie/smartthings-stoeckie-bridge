@@ -13,7 +13,7 @@ One small bridge brings cloud-only appliances into SmartThings:
 | **Tuya / Smart Life** thermostats and heaters, local (optional) | thermostat: on/off, room and floor temperature, set temperature, mode (off, heat, auto, eco, away), heating or idle, child lock. Heater (e.g. infrared panel): on/off, room temperature, set temperature. No cloud after setup | [below](#tuya--smart-life-local) |
 | **Samsung** washer, local (optional, experimental) | on/off, running, phase, remaining time, progress; start, pause, stop. No cloud | [below](#samsung-washer-local-experimental) |
 | **Samsung TV** | not through the bridge: use the Edge driver [Samsung TV (local)](https://github.com/Stoeckie/smartthings-samsung-tv-local), which runs on the hub itself (power, volume, mute, input, channel). The older TV support in the bridge still works but is no longer developed | [smartthings-samsung-tv-local](https://github.com/Stoeckie/smartthings-samsung-tv-local) |
-| **Amazon Echo** (optional, unofficial) | speak, announce, volume, music, sounds, do not disturb, phone notification, bluetooth, Alexa routines; last voice command, alarm, timer and now playing as routine triggers | [below](#amazon-echo-unofficial) |
+| **Amazon Echo** (optional, unofficial) | speak, announce, volume, music, sounds, do not disturb, phone notification, bluetooth, Alexa routines; last voice command, alarm, timer and now playing as routine triggers; temperature of Echos with a sensor | [below](#amazon-echo-unofficial) |
 | **UniFi** firewall switches, local (optional) | a switch per chosen firewall policy: on = a block policy paused (an allow policy enabled), back to normal by itself after the minutes you set. For example internet open for a while for devices you normally keep off it | [below](#unifi-firewall-switches-local) |
 | **iRobot** favorites (optional) | favorite names and rooms for the [iRobot Roomba (local)](https://github.com/Stoeckie/smartthings-irobot-roomba-local) driver | |
 
@@ -197,6 +197,9 @@ Each Echo device has:
   It shows up 5 to 25 s after speaking. The voice history must be on in the Alexa app (Alexa Privacy, voice
   recordings saved). The text is shown in SmartThings but never written to the bridge log. With the local history
   on, it is kept there 7 days.
+* **Temperature** (2026-12-04a): Echos with a built-in temperature sensor (Echo 4th gen, Echo Dot 5th gen and
+  newer) also get a temperature, read every 5 minutes. The device switches to profile `stoeckie-echo-t` at the first
+  value. The bridge log lists the Amazon sensors Alexa reports per Echo every 6 hours.
 
 Volume, playing and connection come in live (Amazon push); do not disturb, alarms and bluetooth every 5 minutes.
 Speaker groups made in the Alexa app get a device too (speak or play music on the whole group). Everything goes through the Amazon cloud: without internet none

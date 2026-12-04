@@ -603,6 +603,9 @@ def test_echo_flow(bridge):
     assert len(cmds) == 1 and cmds[0]["arg"] == "good night" and cmds[0]["forced"]
     paths = {str(e["path"]) for e in evs}
     assert "cap.mediaPlayback.playbackStatus.paused" in paths  # do not disturb was shown at the command already
+    # built-in temperature sensor: profile -t and the temperature
+    assert lua.eval("ECHO.new_profile") == "stoeckie-echo-t"
+    lua.execute('ECHO.events = {}; DRIVER.capability_handlers.refresh.refresh(DRIVER_OBJ, PARENT); DRIVER.capability_handlers.refresh.refresh(DRIVER_OBJ, PARENT)')
 
 
 def test_velux_lock_flow(bridge):

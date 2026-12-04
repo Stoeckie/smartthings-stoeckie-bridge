@@ -92,7 +92,7 @@ local cosock = require "cosock"
 local api = require "bridge_api"
 local sha = require "sha512"
 
-local BUILD = "2026-11-29a"
+local BUILD = "2026-12-04a"
 local FAST_POLL_SECS = 2
 local FAST_POLL_FOR = 40
 local SCAN_CONCURRENCY = 16
@@ -930,6 +930,14 @@ end
 
 -- Amazon Echo (through the bridge: Alexa web API). The bridge only knows the volume set from SmartThings.
 local function emit_echo(dev, s)
+  -- built-in temperature sensor (Echo 4th gen, Dot 5th gen and newer): profile -t once the bridge sends one
+  if tonumber(s.temperature) then
+    if not dev:get_field("echoTemp") then
+      dev:set_field("echoTemp", true, { persist = true })
+      sync_profile(dev)
+    end
+    try_emit(dev, function() return capabilities.temperatureMeasurement.temperature({ value = tonumber(s.temperature), unit = "C" }) end)
+  end
   if tonumber(s.volume) then
     try_emit(dev, function() return capabilities.audioVolume.volume({ value = math.floor(s.volume), unit = "%" }) end)
   end
@@ -1007,7 +1015,7 @@ local function child_profile(key, device)
   -- switch makes app 1.8.54 load the device again (its tile did not open, 2026-11-20)
   -- the dryer keeps its first profile (tests 2026-11-19 with -v2 to -v4 did not make app 1.8.54 open the tile)
   if key:match("^aeg%-") or key == "demo-dryer" then return PROFILE.dryer end
-  if key:match("^echo%-") or key == "demo-echo" then return PROFILE.echo end
+  if key:match("^echo%-") or key == "demo-echo" then return PROFILE.echo .. (device:get_field("echoTemp") and "-t" or "") end
   if key:match("^unifi%-") or key == "demo-netswitch" then return PROFILE.net_switch end
   if key:match("^choice%-") or key == "demo-choice" then return PROFILE.choice end
   if key:match("^samsung%-") or key == "demo-washer" then return PROFILE.washer end
@@ -1030,6 +1038,7 @@ local function profile_markers(want)
     return m
   end
   if want == PROFILE.washer then return { washerProg } end
+  if want == PROFILE.echo .. "-t" then return { capabilities.temperatureMeasurement } end
   -- -v2: dew point components, -v3: wind component
   if want:sub(1, #PROFILE.rainradar) == PROFILE.rainradar then return { windKmh or capabilities.temperatureMeasurement } end
   if want == PROFILE.dishwasher then return { hcProg } end

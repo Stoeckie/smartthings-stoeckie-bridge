@@ -264,3 +264,29 @@ def test_history_waits_without_csrf_token(monkeypatch):
     src.login.give = "tok"
     asyncio.run(src._fetch_history())
     assert calls == ["tok"]
+
+
+def test_sensors():
+    apps = [
+        {"manufacturerName": "Amazon", "applianceTypes": ["TEMPERATURE_SENSOR"], "entityId": "e-kitchen",
+         "alexaDeviceIdentifierList": [{"dmsDeviceSerialNumber": "G0001", "dmsDeviceTypeId": "X"}],
+         "capabilities": [{"interfaceName": "Alexa.TemperatureSensor"}, {"interfaceName": "Alexa.EndpointHealth"}]},
+        {"manufacturerName": "Amazon", "applianceTypes": ["ALEXA_VOICE_ENABLED"], "entityId": "e-show",
+         "alexaDeviceIdentifierList": [{"dmsDeviceSerialNumber": "G0002"}], "capabilities": []},
+        {"manufacturerName": "Philips", "applianceTypes": ["TEMPERATURE_SENSOR"], "entityId": "e-hue",
+         "alexaDeviceIdentifierList": [{"dmsDeviceSerialNumber": "G0002"}]},
+        "junk",
+    ]
+    temp, kinds = sb.echo_sensors_from(apps)
+    assert temp == {"G0001": "e-kitchen"}
+    assert kinds == {"G0001": ["TEMPERATURE_SENSOR", "Alexa.TemperatureSensor"], "G0002": ["ALEXA_VOICE_ENABLED"]}
+    js = {"deviceStates": [
+        {"entity": {"entityId": "e-kitchen"}, "capabilityStates": [
+            '{"namespace":"Alexa.EndpointHealth","name":"connectivity","value":{"value":"OK"}}',
+            '{"namespace":"Alexa.TemperatureSensor","name":"temperature","value":{"value":21.37,"scale":"CELSIUS"}}']},
+        {"entity": {"entityId": "e-f"}, "capabilityStates": [
+            {"namespace": "Alexa.TemperatureSensor", "name": "temperature", "value": {"value": 68, "scale": "FAHRENHEIT"}}]},
+        {"entity": {"entityId": "e-bad"}, "capabilityStates": ["not json"]},
+    ]}
+    assert sb.echo_temps_from(js) == {"e-kitchen": 21.4, "e-f": 20.0}
+    assert sb.echo_temps_from(None) == {} and sb.echo_temps_from({"deviceStates": None}) == {}

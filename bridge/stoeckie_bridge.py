@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-02c"
+VERSION = "2026-12-04a"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -1270,6 +1270,49 @@ def echo_volumes_from(js: Any) -> dict[str, int]:
     return out
 
 
+def echo_sensors_from(appliances: Any) -> tuple[dict[str, str], dict[str, list[str]]]:
+    """Built-in Echo sensors from Alexa's network details: (serial -> temperature entityId, serial -> sensor types).
+    Only Amazon's own appliances that name the Echo serial in alexaDeviceIdentifierList."""
+    temp: dict[str, str] = {}
+    kinds: dict[str, list[str]] = {}
+    for a in appliances or []:
+        if not isinstance(a, dict) or str(a.get("manufacturerName") or "").lower() != "amazon":
+            continue
+        serials = [str(x.get("dmsDeviceSerialNumber")) for x in a.get("alexaDeviceIdentifierList") or []
+                   if isinstance(x, dict) and x.get("dmsDeviceSerialNumber")]
+        types = [str(t) for t in a.get("applianceTypes") or []]
+        ifaces = [str(c.get("interfaceName")) for c in a.get("capabilities") or []
+                  if isinstance(c, dict) and c.get("interfaceName")]
+        for serial in serials:
+            k = kinds.setdefault(serial, [])
+            for t in types + [i for i in ifaces if i not in ("Alexa", "Alexa.EndpointHealth")]:
+                if t not in k:
+                    k.append(t)
+            if a.get("entityId") and ("TEMPERATURE_SENSOR" in types or "Alexa.TemperatureSensor" in ifaces):
+                temp[serial] = str(a["entityId"])
+    return temp, kinds
+
+
+def echo_temps_from(js: Any) -> dict[str, float]:
+    """entityId -> temperature in °C from Alexa's /api/phoenix/state answer."""
+    out: dict[str, float] = {}
+    for st in (js or {}).get("deviceStates") or [] if isinstance(js, dict) else []:
+        try:
+            eid = str(((st or {}).get("entity") or {}).get("entityId") or "")
+            for c in st.get("capabilityStates") or []:
+                c = json.loads(c) if isinstance(c, str) else c
+                if c.get("namespace") == "Alexa.TemperatureSensor" and c.get("name") == "temperature":
+                    v = c.get("value") or {}
+                    t = float(v.get("value"))
+                    if str(v.get("scale") or "CELSIUS").upper().startswith("F"):
+                        t = (t - 32) * 5 / 9
+                    if eid and -40 < t < 80:
+                        out[eid] = round(t, 1)
+        except (TypeError, ValueError, AttributeError):
+            continue
+    return out
+
+
 ECHO_TEXT_CMDS = ("speak", "announce", "command", "routine", "music", "push", "skill", "bluetooth")
 # Alexa sound library ids for the SmartThings list (any other amzn_sfx_ id also works)
 ECHO_SOUNDS = {
@@ -1462,6 +1505,8 @@ class EchoCloud:
         self.player_due: set[str] = set()
         self.push_ok = False
         self.bg: list[asyncio.Task] = []
+        self.temp_ids: dict[str, str] = {}  # Echo serial -> Alexa entityId of its built-in temperature sensor
+        self.sensors_at = 0.0
 
     async def _connect(self) -> None:
         self.login = echo_login_obj(self.a)
@@ -1649,6 +1694,34 @@ class EchoCloud:
             except asyncio.TimeoutError:
                 pass
 
+    async def _fetch_sensors(self) -> None:
+        """Built-in temperature sensors (Echo 4th gen, Dot 5th gen and newer). The list every 6 hours, values each run."""
+        from alexapy import AlexaAPI
+        if time.time() - self.sensors_at > 6 * 3600:
+            apps = await AlexaAPI.get_network_details(self.login) or []
+            self.temp_ids, kinds = echo_sensors_from(apps)
+            self.sensors_at = time.time()
+            for serial, k in kinds.items():
+                d = self.devs.get(serial) or {}
+                log.info("[echo] sensors %s: %s", d.get("accountName") or serial[-4:], ", ".join(k) or "none")
+            log.info("[echo] temperature sensor in %d Echo(s)", len(self.temp_ids))
+        if not self.temp_ids:
+            return
+        js = await AlexaAPI.get_entity_state(self.login, entity_ids=list(self.temp_ids.values()))
+        temps = echo_temps_from(js)
+        for serial, eid in self.temp_ids.items():
+            if eid in temps:
+                self._set(serial, {"temperature": temps[eid]})
+
+    async def _sensor_loop(self) -> None:
+        while True:
+            if self.login is not None and self.devs:
+                try:
+                    await self._fetch_sensors()
+                except Exception as ex:  # noqa: BLE001
+                    log.info("[echo] sensors: %s", safe_err(ex))
+            await asyncio.sleep(300)
+
     async def _push_loop(self) -> None:
         """Live events from Amazon (volume, playing, voice activity); without it the history is checked every 15 s."""
         from alexapy import HTTP2EchoClient
@@ -1683,7 +1756,7 @@ class EchoCloud:
     def _start_background(self) -> None:
         if not self.bg:
             self.bg = [asyncio.create_task(self._history_loop()), asyncio.create_task(self._status_loop()),
-                       asyncio.create_task(self._push_loop())]
+                       asyncio.create_task(self._push_loop()), asyncio.create_task(self._sensor_loop())]
 
     async def _fetch_volumes(self) -> None:
         """Current speaker volume of every Echo (one request for all devices)."""
@@ -5991,7 +6064,7 @@ async def demo_devices() -> None:
     await demo_car("refresh", None)
     echo = {"volume": 30, "said": [], "dnd": "off", "playback": "stopped", "nowPlaying": "", "bluetooth": "none",
             "nextAlarm": "07:00", "timer": "none", "lastCommand": "what time is it",
-            "lastCommandTime": "2026-11-11T07:00:00Z"}
+            "lastCommandTime": "2026-11-11T07:00:00Z", "temperature": 20.5}
 
     async def demo_echo(cmd, value):
         if cmd == "volume":
