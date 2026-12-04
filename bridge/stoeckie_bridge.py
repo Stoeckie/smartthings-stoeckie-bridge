@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-05h"
+VERSION = "2026-12-05i"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -1927,16 +1927,21 @@ class EchoCloud:
                " featureOperationName code } errors { code message } } }")
         motion_eps = [ep for e, ep in eps.items() if ep and e in getattr(self, "motion_entities", set())] or \
             [ep for ep in eps.values() if ep]
-        for how, q in (("FeatureControlRequest", '{ __type(name: "FeatureControlRequest") { inputFields { name type { name kind ofType { name } } } } }'),
-                       ("FeatureOperation", '{ __type(name: "FeatureOperation") { fields { name } } }')):
-            try:
-                status, js, body = await self._alexa_json("post", "/nexus/v1/graphql", {"query": q})
-                log.info("[echo] probe %s: HTTP %s %s", how, status, json.dumps((js or {}).get("data") if isinstance(js, dict) else body[:80])[:500])
-            except Exception as ex:  # noqa: BLE001
-                log.info("[echo] probe %s: %s", how, safe_err(ex))
-        for op in ("enable", "turnOn", "setEnablementState"):
+        # the operation names Amazon knows (enum), filtered to the ones that can switch something on
+        ops: list[str] = []
+        try:
+            status, js, body = await self._alexa_json("post", "/nexus/v1/graphql", {
+                "query": '{ __type(name: "FeatureOperationName") { enumValues { name } } }'})
+            ops = [str(v.get("name")) for v in ((((js or {}).get("data") or {}).get("__type") or {}).get("enumValues") or [])]
+            cand = [o for o in ops if any(w in o.lower() for w in ("enabl", "motion", "detect", "presence", "occup"))]
+            log.info("[echo] operations: %d, candidates %s", len(ops), cand[:40])
+        except Exception as ex:  # noqa: BLE001
+            log.info("[echo] operations: %s", safe_err(ex))
+            cand = []
+        tries = [o for o in cand if "disable" not in o.lower() and "off" not in o.lower()][:6]
+        for op in tries:
             reqs = [{"endpointId": ep, "featureName": "motionSensor", "featureOperationName": op} for ep in motion_eps]
-            if op == "setEnablementState":
+            if op.lower().startswith("set"):
                 for r in reqs:
                     r["payload"] = {"enablementState": "ENABLED"}
             try:
