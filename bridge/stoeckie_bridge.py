@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-04c"
+VERSION = "2026-12-04d"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -1746,22 +1746,26 @@ class EchoCloud:
 
     async def _appliances(self) -> list[dict[str, Any]]:
         """Alexa's smart home appliances: GraphQL first, the older phoenix list when that gives none."""
-        from alexapy import AlexaAPI
-        from alexapy.helpers import get_json_value
         from alexapy.const import GQL_SMARTHOME_QUERY
+        lg = self.login
         for how, method, path, data in (("graphql", "post", "/nexus/v1/graphql", {"query": GQL_SMARTHOME_QUERY}),
                                         ("phoenix", "get", "/api/phoenix", None)):
             try:
-                r = await AlexaAPI._static_request(method, self.login, path, data=data)
-                js, *_ = await get_json_value(r, None, dict)
+                url = "https://alexa." + lg.url + path
+                async with getattr(lg.session, method)(url, json=data, headers=lg._headers.copy(), ssl=lg._ssl) as r:
+                    body = await r.text()
+                js = None
+                try:
+                    js = json.loads(body)
+                except ValueError:
+                    pass
                 apps = echo_appliances_in(js)
-                if not apps:
-                    err = (js or {}).get("errors") if isinstance(js, dict) else None
-                    log.info("[echo] %s: HTTP %s, no appliances (keys %s%s)", how, getattr(r, "status", "?"),
-                             sorted(js)[:8] if isinstance(js, dict) else type(js).__name__,
-                             ", error " + str((err or [{}])[0].get("message"))[:120] if isinstance(err, list) else "")
-                    continue
-                return apps
+                if apps:
+                    return apps
+                err = js.get("errors") if isinstance(js, dict) else None
+                log.info("[echo] %s: HTTP %s %s, no appliances (keys %s%s)", how, r.status, r.content_type,
+                         sorted(js)[:8] if isinstance(js, dict) else repr(body[:80]),
+                         ", error " + str((err or [{}])[0].get("message"))[:160] if isinstance(err, list) else "")
             except Exception as ex:  # noqa: BLE001
                 log.info("[echo] %s: %s", how, safe_err(ex))
         return []
