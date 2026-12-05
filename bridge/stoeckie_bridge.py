@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-05v"
+VERSION = "2026-12-05w"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -7325,7 +7325,11 @@ async def admin_device_preferences(a: dict[str, Any]) -> Any:
     if not isinstance(values, dict) or any(re.search(r"(?i)code|password|token|secret|key", k) for k in values):
         raise ValueError("values: {name: value}, no codes or keys")
     prefs = (cur or {}).get("values") if isinstance(cur, dict) else None
-    bodies = []
+    # client API (as the app): a list of {name, preferenceType, value}
+    ptype = {k: (v or {}).get("preferenceType") for k, v in (prefs or {}).items()} if isinstance(prefs, dict) else {}
+    bodies: list[Any] = [[{"name": k, "preferenceType": ptype.get(k), "value": v} for k, v in values.items()],
+                         [{"preferenceId": k, "value": v} for k, v in values.items()],
+                         [{"name": k, "value": v} for k, v in values.items()]]
     if isinstance(prefs, dict):
         new = json.loads(json.dumps(prefs))
         for k, v in values.items():
