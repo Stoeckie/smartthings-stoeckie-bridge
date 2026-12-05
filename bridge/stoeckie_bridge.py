@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-05q"
+VERSION = "2026-12-05r"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -6898,6 +6898,45 @@ async def st_tool(name: str, a: dict) -> Any:
                     break
         return {"device": _label(d), "hours": hours, "source": "local history" if local else "SmartThings (7 days)",
                 "events": len(events), "series": series_compact(events, bucket, want)}
+    if name == "hot_water":
+        if not (claude_cfg().get("history") and HISTORY_FILE.exists()):
+            raise ValueError("the local history is off")
+        c = await st.load()
+        hours = max(1.0, min(24 * 90.0, float(a.get("hours") or 48)))
+        since = int((time.time() - hours * 3600) * 1000)
+        h = history_open()
+        probe = st_find_device(c, a.get("device") or "Climate Boiler Hot Water Out")
+
+        async def ev(label: str) -> list[dict]:
+            try:
+                return await asyncio.to_thread(h.events, st_find_device(c, label)["deviceId"], since - 3600000)
+            except Exception:  # noqa: BLE001
+                return []
+        pe = await asyncio.to_thread(h.events, probe["deviceId"], since - 3600000)
+        pts = [(e["epoch"], e["value"]) for e in pe
+               if e["attribute"] == "temperature" and isinstance(e["value"], (int, float))]
+        light = [(e["epoch"], e["value"]) for e in await ev("Light Bathroom 1") if e["attribute"] == "switch"]
+        voice = [e["epoch"] for e in await ev("Echo Bathroom") if e["attribute"] == "lastCommandTime"]
+        draws = [d for d in hot_water_events(pts, light, voice) if d["start_ms"] >= since]
+
+        def loc(ms: int | None) -> str | None:
+            return time.strftime("%Y-%m-%d %H:%M", time.localtime(ms / 1000)) if ms else None
+        days: dict[str, dict[str, Any]] = {}
+        for d in draws:
+            day = days.setdefault((loc(d["start_ms"]) or "")[:10], {"showers": 0, "shower_minutes": [0.0, 0.0], "taps": 0})
+            if d["kind"] == "shower":
+                day["showers"] += 1
+                day["shower_minutes"][0] += d["minutes"][0]
+                day["shower_minutes"][1] += d["minutes"][1] or d["minutes"][0]
+            else:
+                day["taps"] += 1
+        for day in days.values():
+            day["shower_minutes"] = [round(x) for x in day["shower_minutes"]]
+        return {"device": _label(probe), "hours": hours, "per_day": days,
+                "draws": [{"start": loc(d["start_ms"]), "kind": d["kind"], "minutes": d["minutes"], "peak": d["peak"],
+                           "from": d["from"], "ongoing": d["ongoing"], "bathroom_light": d["bathroom_light"],
+                           "bathroom_voice": d["bathroom_voice"]} for d in draws],
+                "note": "minutes is a range: from the last flat report to the first falling one"}
     if name == "history_status":
         if not claude_cfg().get("history"):
             return {"history": "off (claude.history in config.json)"}
@@ -7037,6 +7076,13 @@ CLAUDE_TOOLS = [
      "attribute = only attributes or capabilities with this text in the name (e.g. temperature, setpoint, switch).",
      "inputSchema": {"type": "object", "properties": {"device": {"type": "string"}, "hours": {"type": "number"},
                      "bucket": {"type": "number"}, "attribute": {"type": "string"}}, "required": ["device"]},
+     "annotations": {"readOnlyHint": True}},
+    {"name": "hot_water", "description": "Hot water use from the local history of a probe on the pipe out of the "
+     "boiler (default device 'Climate Boiler Hot Water Out'): every draw with start (local time), how long the water "
+     "flowed (a range: the probe may be silent on a plateau), peak temperature, shower or tap, and whether the "
+     "bathroom light was on or the bathroom Echo heard a voice command; plus showers per day. hours = how far back "
+     "(default 48).", "inputSchema": {"type": "object", "properties": {"hours": {"type": "number"},
+                                                                      "device": {"type": "string"}}},
      "annotations": {"readOnlyHint": True}},
     {"name": "history_status", "description": "The local history store: on or off, number of events and devices, "
      "oldest and newest event, size, the busiest attributes of the last 24 hours, the number of Echo requests (Alexa "
@@ -8640,6 +8686,52 @@ def history_max_bytes(cfg: dict[str, Any] | None = None) -> int:
     except (TypeError, ValueError):
         gb = 10.0
     return int(max(0.05, min(500.0, gb)) * 1024 ** 3)
+
+
+def hot_water_events(points: list[tuple[int, float]], light: list[tuple[int, str]] | None = None,
+                     voice: list[int] | None = None) -> list[dict[str, Any]]:
+    """Draws of hot water from a probe on the pipe out of the boiler: (epoch ms, degrees) oldest first.
+    A draw starts with a fast rise (>= 1 degree within 2 minutes: only flowing water heats the pipe that fast) and
+    ends when the pipe starts to cool. While the temperature stays flat the probe may report nothing, so the end lies
+    between the last flat report and the first falling one (end_lo, end_hi). Each draw has its own rise and cooling,
+    so three short taps in a row stay three taps. A shower reaches the boiler plateau (>= 48) and flows >= 4 min.
+    light: (ms, "on"/"off") of the bathroom light, voice: ms of voice commands on the bathroom Echo (context only)."""
+    pts = sorted((int(t), float(v)) for t, v in points if v is not None)
+    out: list[dict[str, Any]] = []
+    i = 1
+    while i < len(pts):
+        (t0, v0), (t1, v1) = pts[i - 1], pts[i]
+        if v1 - v0 >= 1.0 and t1 - t0 <= 120000:
+            j, peak = i, v1
+            while j + 1 < len(pts) and pts[j + 1][1] >= pts[j][1] - 0.15:
+                j += 1
+                peak = max(peak, pts[j][1])
+            end_lo = pts[j][0]
+            end_hi = pts[j + 1][0] if j + 1 < len(pts) else None
+            lo = (end_lo - t0) / 60000
+            hi = (end_hi - t0) / 60000 if end_hi else None
+            kind = "shower" if peak >= 48 and (hi if hi is not None else lo) >= 4 else "tap"
+            out.append({"start_ms": t0, "end_lo_ms": end_lo, "end_hi_ms": end_hi,
+                        "minutes": [round(lo, 1), round(hi, 1) if hi is not None else None], "peak": round(peak, 1),
+                        "from": round(v0, 1), "kind": kind, "ongoing": end_hi is None})
+            i = j + 1
+        else:
+            i += 1
+    on_spans: list[tuple[int, int]] = []
+    on = None
+    for t, st_ in sorted(light or []):
+        if st_ == "on" and on is None:
+            on = t
+        elif st_ == "off" and on is not None:
+            on_spans.append((on, t))
+            on = None
+    if on is not None:
+        on_spans.append((on, 2 ** 62))
+    for e in out:
+        a, b = e["start_ms"] - 300000, (e["end_hi_ms"] or e["end_lo_ms"]) + 300000
+        e["bathroom_light"] = any(x <= b and y >= a for x, y in on_spans)
+        e["bathroom_voice"] = any(a <= v <= b for v in voice or [])
+    return out
 
 
 class History:
