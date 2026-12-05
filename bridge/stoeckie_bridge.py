@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-05r"
+VERSION = "2026-12-05s"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -6933,9 +6933,11 @@ async def st_tool(name: str, a: dict) -> Any:
         for day in days.values():
             day["shower_minutes"] = [round(x) for x in day["shower_minutes"]]
         return {"device": _label(probe), "hours": hours, "per_day": days,
+                # context (DS 5-12): the "Light Bathroom" lamps are in the bathroom of the master bedroom (Bedroom DJ),
+                # Echo Bathroom is in the other bathroom
                 "draws": [{"start": loc(d["start_ms"]), "kind": d["kind"], "minutes": d["minutes"], "peak": d["peak"],
-                           "from": d["from"], "ongoing": d["ongoing"], "bathroom_light": d["bathroom_light"],
-                           "bathroom_voice": d["bathroom_voice"]} for d in draws],
+                           "from": d["from"], "ongoing": d["ongoing"], "light_bedroom_bathroom": d["bathroom_light"],
+                           "voice_echo_bathroom": d["bathroom_voice"]} for d in draws],
                 "note": "minutes is a range: from the last flat report to the first falling one"}
     if name == "history_status":
         if not claude_cfg().get("history"):
@@ -7080,7 +7082,8 @@ CLAUDE_TOOLS = [
     {"name": "hot_water", "description": "Hot water use from the local history of a probe on the pipe out of the "
      "boiler (default device 'Climate Boiler Hot Water Out'): every draw with start (local time), how long the water "
      "flowed (a range: the probe may be silent on a plateau), peak temperature, shower or tap, and whether the "
-     "bathroom light was on or the bathroom Echo heard a voice command; plus showers per day. hours = how far back "
+     "light of the bedroom bathroom was on or Echo Bathroom (other bathroom) heard a voice command; plus showers "
+     "per day. hours = how far back "
      "(default 48).", "inputSchema": {"type": "object", "properties": {"hours": {"type": "number"},
                                                                       "device": {"type": "string"}}},
      "annotations": {"readOnlyHint": True}},
