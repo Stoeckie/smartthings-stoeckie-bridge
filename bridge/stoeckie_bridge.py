@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-05w"
+VERSION = "2026-12-05x"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -6915,7 +6915,7 @@ async def st_tool(name: str, a: dict) -> Any:
         pe = await asyncio.to_thread(h.events, probe["deviceId"], since - 3600000)
         pts = [(e["epoch"], e["value"]) for e in pe
                if e["attribute"] == "temperature" and isinstance(e["value"], (int, float))]
-        light = [(e["epoch"], e["value"]) for e in await ev("Light Bathroom 1") if e["attribute"] == "switch"]
+        light: list = []  # the "Light Bathroom" lamps are in the bedroom bathroom (bath, washbasin): no shower info
         voice = [e["epoch"] for e in await ev("Echo Bathroom") if e["attribute"] == "lastCommandTime"]
         draws = [d for d in hot_water_events(pts, light, voice) if d["start_ms"] >= since]
 
@@ -6936,7 +6936,7 @@ async def st_tool(name: str, a: dict) -> Any:
                 # context (DS 5-12): the "Light Bathroom" lamps are in the bathroom of the master bedroom (bath and
                 # washbasin), Echo Bathroom is in the shower room
                 "draws": [{"start": loc(d["start_ms"]), "kind": d["kind"], "minutes": d["minutes"], "peak": d["peak"],
-                           "from": d["from"], "ongoing": d["ongoing"], "light_bedroom_bathroom": d["bathroom_light"],
+                           "from": d["from"], "ongoing": d["ongoing"],
                            "voice_echo_shower_room": d["bathroom_voice"]} for d in draws],
                 "note": "minutes is a range: from the last flat report to the first falling one"}
     if name == "history_status":
@@ -7081,9 +7081,8 @@ CLAUDE_TOOLS = [
      "annotations": {"readOnlyHint": True}},
     {"name": "hot_water", "description": "Hot water use from the local history of a probe on the pipe out of the "
      "boiler (default device 'Climate Boiler Hot Water Out'): every draw with start (local time), how long the water "
-     "flowed (a range: the probe may be silent on a plateau), peak temperature, shower or tap, and whether the "
-     "light of the bedroom bathroom (bath, washbasin) was on or Echo Bathroom (in the shower room) heard a voice command; plus showers "
-     "per day. hours = how far back "
+     "flowed (a range: the probe may be silent on a plateau), peak temperature, shower or tap, and whether "
+     "Echo Bathroom (in the shower room) heard a voice command; plus showers per day. hours = how far back "
      "(default 48).", "inputSchema": {"type": "object", "properties": {"hours": {"type": "number"},
                                                                       "device": {"type": "string"}}},
      "annotations": {"readOnlyHint": True}},
