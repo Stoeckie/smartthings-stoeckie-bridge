@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-05p"
+VERSION = "2026-12-05q"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -1860,7 +1860,10 @@ class EchoCloud:
             status, js, body = await self._alexa_json("post", "/nexus/v1/graphql", {
                 "operationName": "getEndpointFeatures", "query": ECHO_GQL_TEMPS,
                 "variables": {"endpointIds": list(eps.values())}})
-            by_ep = echo_gql_values(js)
+            # Alexa never updates the motion state it reports here (presence only drives its own routines), so
+            # only the temperature is used; presence comes through Alexa routines and virtual switches
+            by_ep = {ep: {k: v for k, v in d.items() if k != "motion"} for ep, d in echo_gql_values(js).items()}
+            by_ep = {ep: d for ep, d in by_ep.items() if d}
             vals = {e: by_ep[ep] for e, ep in eps.items() if ep in by_ep}
             if not getattr(self, "features_logged", False):
                 self.features_logged = True
