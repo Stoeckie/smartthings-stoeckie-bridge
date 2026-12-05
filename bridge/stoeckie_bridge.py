@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-05n"
+VERSION = "2026-12-05o"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -9147,6 +9147,14 @@ def _routine_summary(r: dict[str, Any]) -> dict[str, Any]:
 
 
 async def admin_alexa_routines(a: dict[str, Any]) -> Any:
+    if a.get("path"):
+        # read only: any GET under /api/behaviors/ (to see the formats Amazon uses)
+        path = str(a["path"])
+        if not re.fullmatch(r"/api/behaviors/[A-Za-z0-9_./?=&:%-]{1,300}", path) or ".." in path:
+            raise ValueError("path: a GET path under /api/behaviors/")
+        status, js = await _alexa_call("GET", path)
+        txt = json.dumps(js, ensure_ascii=False)
+        return {"status": status, "answer": js if len(txt) < 60000 else txt[:60000]}
     if a.get("endpoints") is not None:
         # Alexa's devices with their endpoint id (what routine triggers and actions name as target)
         e = _echo_live()
@@ -9179,7 +9187,7 @@ async def admin_alexa_routines(a: dict[str, Any]) -> Any:
 
 async def admin_alexa_routine_put(a: dict[str, Any]) -> Any:
     rule = a.get("rule")
-    if not isinstance(rule, dict) or not rule.get("triggers") or not rule.get("sequence"):
+    if not isinstance(rule, dict) or not rule.get("triggers") or not (rule.get("sequence") or rule.get("sequenceJson")):
         raise ValueError("rule: a routine JSON with triggers and sequence")
     from urllib.parse import quote
     rid = rule.get("automationId")
@@ -9708,9 +9716,10 @@ ADMIN_TOOLS = [
     {"name": "alexa_routines", "description": "Admin: the Alexa routines of the Echo account (Amazon's own routine "
      "API, as the Alexa app uses it). Without id: name, id, on/off, triggers and number of actions of each "
      "(text = only routines with it in the name). With id: the full routine JSON (to copy or change with "
-     "alexa_routine_put). With endpoints (text, may be empty): Alexa's devices with their endpoint id.",
+     "alexa_routine_put). With endpoints (text, may be empty): Alexa's devices with their endpoint id. With path: "
+     "a read only GET of that path under /api/behaviors/.",
      "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "text": {"type": "string"},
-                                                     "endpoints": {"type": "string"}}}},
+                                                     "endpoints": {"type": "string"}, "path": {"type": "string"}}}},
     {"name": "alexa_routine_put", "description": "Admin: create an Alexa routine (rule = routine JSON in the format "
      "alexa_routines returns, without automationId) or replace one (with automationId). Only for routines the owner "
      "asked for in the chat. Returns Amazon's answer.",
