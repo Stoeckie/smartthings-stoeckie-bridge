@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-05t"
+VERSION = "2026-12-05u"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -7288,6 +7288,65 @@ async def admin_st_raw(method: str, url: str, data: bytes | None = None, ctype: 
             return j
 
 
+async def _st_try(method: str, url: str, body: Any = None, accept: str = "application/json") -> tuple[int, Any]:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
+        tok = await ST_CLOUD._token(session)
+        hdr = {"Authorization": "Bearer " + tok, "Accept": accept}
+        async with session.request(method, url, headers=hdr, json=body) as r:
+            txt = await r.text()
+            try:
+                return r.status, (json.loads(txt) if txt else None)
+            except ValueError:
+                return r.status, txt[:300]
+
+
+async def admin_device_preferences(a: dict[str, Any]) -> Any:
+    """Read the settings of a device, or change some (values = {name: value}). Never for HomeKit codes or keys."""
+    c = await ST_CLOUD.load(True)
+    d = st_find_device(c, a.get("device", ""))
+    did = d["deviceId"]
+    values = a.get("values")
+    tried: list[str] = []
+    cur: Any = None
+    for host in ("https://api.smartthings.com", "https://client.smartthings.com"):
+        for acc in ("application/json", "application/vnd.smartthings+json;v=20170916", "*/*"):
+            st_, j = await _st_try("GET", f"{host}/devices/{did}/preferences", None, acc)
+            tried.append(f"GET {host.split('//')[1].split('.')[0]} {acc.split(';')[0]}: {st_}")
+            if st_ < 300:
+                cur = j
+                break
+        if cur is not None:
+            break
+    if not values:
+        txt = json.dumps(cur)
+        if re.search(r"(?i)homekit|setup.?code|password|token|secret|key\b", txt):
+            return {"device": _label(d), "note": "not shown (may hold a code or key)", "tried": tried}
+        return {"device": _label(d), "preferences": cur, "tried": tried}
+    if not isinstance(values, dict) or any(re.search(r"(?i)code|password|token|secret|key", k) for k in values):
+        raise ValueError("values: {name: value}, no codes or keys")
+    prefs = (cur or {}).get("values") if isinstance(cur, dict) else None
+    bodies = []
+    if isinstance(prefs, dict):
+        new = json.loads(json.dumps(prefs))
+        for k, v in values.items():
+            ent = new.get(k) if isinstance(new.get(k), dict) else {}
+            ent["value"] = v
+            new[k] = ent
+        bodies.append({"values": new})
+    bodies.append({"values": {k: {"value": v} for k, v in values.items()}})
+    bodies.append({k: v for k, v in values.items()})
+    for host in ("https://api.smartthings.com", "https://client.smartthings.com"):
+        for method in ("PUT", "PATCH"):
+            for b in bodies:
+                st_, j = await _st_try(method, f"{host}/devices/{did}/preferences", b,
+                                       "application/vnd.smartthings+json;v=20170916")
+                tried.append(f"{method} {host.split('//')[1].split('.')[0]}: {st_} {str(j)[:80] if st_ >= 300 else ''}")
+                if st_ < 300:
+                    log.info("[admin] preferences of %s changed: %s", _label(d), ", ".join(values))
+                    return {"device": _label(d), "changed": list(values), "tried": tried}
+    raise RuntimeError("SmartThings refused: " + "; ".join(tried)[:900])
+
+
 async def admin_hubs(force: bool = False) -> list[dict[str, Any]]:
     if not force and ADMIN_STATE["hubs"] and time.time() - ADMIN_STATE["hubs_t"] < 600:
         return ADMIN_STATE["hubs"]
@@ -9827,6 +9886,10 @@ ADMIN_TOOLS = [
      "alexa_routines returns, without automationId) or replace one (with automationId). Only for routines the owner "
      "asked for in the chat. Returns Amazon's answer.",
      "inputSchema": {"type": "object", "properties": {"rule": {"type": "object"}}, "required": ["rule"]}},
+    {"name": "device_preferences", "description": "Admin: the settings of a device (device = name or id), or change "
+     "some with values = {name: value}. Not for codes, keys or passwords.",
+     "inputSchema": {"type": "object", "properties": {"device": {"type": "string"}, "values": {"type": "object"}},
+                     "required": ["device"]}},
     {"name": "virtual_switch_create", "description": "Admin: make a new virtual switch in SmartThings (name, room = "
      "an existing room). It shows up in Alexa through the SmartThings skill, so an Alexa routine can switch it.",
      "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}, "room": {"type": "string"}},
@@ -9896,6 +9959,8 @@ async def admin_tool(name: str, a: dict) -> Any:
         return await admin_alexa_routine_put(a)
     if name == "virtual_switch_create":
         return await admin_virtual_switch(a)
+    if name == "device_preferences":
+        return await admin_device_preferences(a)
     raise ValueError(name)
 
 
