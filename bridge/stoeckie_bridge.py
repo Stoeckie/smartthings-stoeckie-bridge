@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-05l"
+VERSION = "2026-12-05m"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -9147,6 +9147,23 @@ def _routine_summary(r: dict[str, Any]) -> dict[str, Any]:
 
 
 async def admin_alexa_routines(a: dict[str, Any]) -> Any:
+    if a.get("endpoints") is not None:
+        # Alexa's devices with their endpoint id (what routine triggers and actions name as target)
+        e = _echo_live()
+        status, js, body = await e._alexa_json("post", "/nexus/v1/graphql", {"query": ECHO_GQL_ENDPOINTS.replace(
+            "applianceId", "applianceId friendlyName")})
+        items = ((((js or {}).get("data") or {}).get("endpoints") or {}).get("items") or []) if isinstance(js, dict) else []
+        text = str(a.get("endpoints") or "").lower()
+        out = []
+        for it in items:
+            la = it.get("legacyAppliance") or {}
+            name = str(la.get("friendlyName") or "")
+            if text and text not in name.lower():
+                continue
+            serials = [x.get("dmsDeviceSerialNumber") for x in la.get("alexaDeviceIdentifierList") or [] if isinstance(x, dict)]
+            out.append({"name": name, "endpointId": it.get("id"), "types": la.get("applianceTypes"),
+                        "maker": la.get("manufacturerName"), "echo": bool(serials)})
+        return {"count": len(out), "endpoints": out[:300]}
     status, js = await _alexa_call("GET", "/api/behaviors/v2/automations?limit=2000")
     if status >= 300 or not isinstance(js, list):
         raise RuntimeError(f"Alexa routines: HTTP {status} {str(js)[:200]}")
@@ -9685,8 +9702,9 @@ ADMIN_TOOLS = [
     {"name": "alexa_routines", "description": "Admin: the Alexa routines of the Echo account (Amazon's own routine "
      "API, as the Alexa app uses it). Without id: name, id, on/off, triggers and number of actions of each "
      "(text = only routines with it in the name). With id: the full routine JSON (to copy or change with "
-     "alexa_routine_put).", "inputSchema": {"type": "object", "properties": {"id": {"type": "string"},
-                                                                           "text": {"type": "string"}}}},
+     "alexa_routine_put). With endpoints (text, may be empty): Alexa's devices with their endpoint id.",
+     "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "text": {"type": "string"},
+                                                     "endpoints": {"type": "string"}}}},
     {"name": "alexa_routine_put", "description": "Admin: create an Alexa routine (rule = routine JSON in the format "
      "alexa_routines returns, without automationId) or replace one (with automationId). Only for routines the owner "
      "asked for in the chat. Returns Amazon's answer.",
