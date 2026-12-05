@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-05k"
+VERSION = "2026-12-05l"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -1598,10 +1598,15 @@ def echo_save_tokens(login) -> None:
     save_config(cfg)
 
 
+ECHO_LIVE: Any = None  # the running EchoCloud (for the Alexa routine tools)
+
+
 class EchoCloud:
     REFRESH = 900  # device list every 15 minutes
 
     def __init__(self, cfg: dict[str, Any]) -> None:
+        global ECHO_LIVE
+        ECHO_LIVE = self
         self.a = cfg.get("echo") or {}
         self.login = None
         self.wake = asyncio.Event()
@@ -9104,6 +9109,94 @@ async def history_loop() -> None:
         await asyncio.sleep(HISTORY_EVERY)
 
 
+def _echo_live() -> Any:
+    e = ECHO_LIVE
+    if e is None or e.login is None:
+        raise RuntimeError("the Echo part is not logged in")
+    return e
+
+
+async def _alexa_call(method: str, path: str, body: Any = None) -> tuple[int, Any]:
+    """An Alexa web API call with the session of the Echo part (website identity, as the Alexa web app)."""
+    lg = _echo_live().login
+    hdr = lg._headers.copy()
+    csrf = next((c.value for c in lg.session.cookie_jar if c.key == "csrf"), None)
+    if csrf:
+        hdr["csrf"] = csrf
+    hdr.update({"Accept": "application/json", "Content-Type": "application/json; charset=utf-8"})
+    async with lg.session.request(method, "https://alexa." + lg.url + path, json=body, headers=hdr, ssl=lg._ssl,
+                                  timeout=aiohttp.ClientTimeout(total=30)) as r:
+        txt = await r.text()
+    try:
+        return r.status, (json.loads(txt) if txt else None)
+    except ValueError:
+        return r.status, txt[:300]
+
+
+def _routine_summary(r: dict[str, Any]) -> dict[str, Any]:
+    trig = []
+    for t in r.get("triggers") or []:
+        p = t.get("payload") or {}
+        trig.append({k: v for k, v in {"type": t.get("type"), "utterance": p.get("utterance"),
+                                       "device": p.get("deviceSerialNumber") or p.get("entityId") or
+                                       (p.get("endpointId") if isinstance(p.get("endpointId"), str) else None),
+                                       "event": p.get("eventType") or p.get("name")}.items() if v})
+    seq = json.dumps(r.get("sequence") or {})
+    return {"id": r.get("automationId"), "name": r.get("name"), "status": r.get("status"), "triggers": trig,
+            "actions": seq.count('"type"')}
+
+
+async def admin_alexa_routines(a: dict[str, Any]) -> Any:
+    status, js = await _alexa_call("GET", "/api/behaviors/v2/automations?limit=2000")
+    if status >= 300 or not isinstance(js, list):
+        raise RuntimeError(f"Alexa routines: HTTP {status} {str(js)[:200]}")
+    if a.get("id"):
+        hit = [r for r in js if r.get("automationId") == a["id"]]
+        if not hit:
+            raise ValueError("no routine with that id")
+        return hit[0]
+    text = str(a.get("text") or "").lower()
+    return {"count": len(js), "routines": [_routine_summary(r) for r in js
+                                           if not text or text in str(r.get("name") or "").lower()]}
+
+
+async def admin_alexa_routine_put(a: dict[str, Any]) -> Any:
+    rule = a.get("rule")
+    if not isinstance(rule, dict) or not rule.get("triggers") or not rule.get("sequence"):
+        raise ValueError("rule: a routine JSON with triggers and sequence")
+    from urllib.parse import quote
+    rid = rule.get("automationId")
+    if rid:
+        status, js = await _alexa_call("PUT", "/api/behaviors/v2/automations/" + quote(str(rid), safe=""), rule)
+    else:
+        status, js = await _alexa_call("POST", "/api/behaviors/v2/automations", rule)
+    log.info("[admin] Alexa routine %s %r: HTTP %s", "changed" if rid else "created", str(rule.get("name"))[:60], status)
+    if status >= 300:
+        raise RuntimeError(f"Alexa: HTTP {status} {str(js)[:400]}")
+    return {"status": status, "answer": js if not isinstance(js, dict) else
+            {k: js.get(k) for k in ("automationId", "name", "status") if k in js} or js}
+
+
+async def admin_virtual_switch(a: dict[str, Any]) -> Any:
+    label = " ".join(str(a.get("name") or "").split())
+    if not label or len(label) > 80:
+        raise ValueError("name: 1 to 80 characters")
+    c = await ST_CLOUD.load(True)
+    if any(_norm(_label(x)) == _norm(label) for x in c.get("devices") or []):
+        raise ValueError(f"a device is already called {label}")
+    body: dict[str, Any] = {"name": label, "prototype": "VIRTUAL_SWITCH",
+                            "owner": {"ownerType": "LOCATION", "ownerId": c["loc"]["locationId"]}}
+    room = " ".join(str(a.get("room") or "").split())
+    if room:
+        hit = [r for r in c.get("rooms") or [] if r.get("roomId") == room or _norm(r.get("name")) == _norm(room)]
+        if len(hit) != 1:
+            raise ValueError("room: one of " + ", ".join(sorted(str(r.get("name")) for r in c.get("rooms") or [])))
+        body["roomId"] = hit[0]["roomId"]
+    j = await admin_st_raw("POST", "https://api.smartthings.com/virtualdevices/prototypes", body=body)
+    log.info("[admin] virtual switch %s made", label)
+    return {"id": (j or {}).get("deviceId"), "name": (j or {}).get("label") or label, "room": room or None}
+
+
 async def admin_device_rename(a: dict[str, Any]) -> dict[str, Any]:
     """Give one device another name (label) and/or put it in another room. Nothing else of the device changes."""
     c = await ST_CLOUD.load(True)
@@ -9589,6 +9682,19 @@ ADMIN_TOOLS = [
      "change (vmid, action list|create, name, description). Rollback and delete are left to the owner.",
      "inputSchema": {"type": "object", "properties": {"vmid": {"type": "number"}, "action": {"type": "string"},
                      "name": {"type": "string"}, "description": {"type": "string"}}, "required": ["vmid"]}},
+    {"name": "alexa_routines", "description": "Admin: the Alexa routines of the Echo account (Amazon's own routine "
+     "API, as the Alexa app uses it). Without id: name, id, on/off, triggers and number of actions of each "
+     "(text = only routines with it in the name). With id: the full routine JSON (to copy or change with "
+     "alexa_routine_put).", "inputSchema": {"type": "object", "properties": {"id": {"type": "string"},
+                                                                           "text": {"type": "string"}}}},
+    {"name": "alexa_routine_put", "description": "Admin: create an Alexa routine (rule = routine JSON in the format "
+     "alexa_routines returns, without automationId) or replace one (with automationId). Only for routines the owner "
+     "asked for in the chat. Returns Amazon's answer.",
+     "inputSchema": {"type": "object", "properties": {"rule": {"type": "object"}}, "required": ["rule"]}},
+    {"name": "virtual_switch_create", "description": "Admin: make a new virtual switch in SmartThings (name, room = "
+     "an existing room). It shows up in Alexa through the SmartThings skill, so an Alexa routine can switch it.",
+     "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}, "room": {"type": "string"}},
+                     "required": ["name"]}},
     {"name": "pve_create", "description": "Admin: make a NEW Proxmox VM from a cloud image in local:import "
      "(cloud-init, user david, vendor snippet with Docker and guest agent, starts on boot). action options = list "
      "images, snippets and VM ids in use. Otherwise: vmid (unused), name, bridge vmbr0 (IoT, ip 192.168.2.x/24) or "
@@ -9648,6 +9754,12 @@ async def admin_tool(name: str, a: dict) -> Any:
         return await admin_pve_snapshot(a)
     if name == "pve_create":
         return await admin_pve_create(a)
+    if name == "alexa_routines":
+        return await admin_alexa_routines(a)
+    if name == "alexa_routine_put":
+        return await admin_alexa_routine_put(a)
+    if name == "virtual_switch_create":
+        return await admin_virtual_switch(a)
     raise ValueError(name)
 
 
