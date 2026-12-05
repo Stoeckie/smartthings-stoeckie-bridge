@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-05u"
+VERSION = "2026-12-05v"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -7335,12 +7335,14 @@ async def admin_device_preferences(a: dict[str, Any]) -> Any:
         bodies.append({"values": new})
     bodies.append({"values": {k: {"value": v} for k, v in values.items()}})
     bodies.append({k: v for k, v in values.items()})
-    for host in ("https://api.smartthings.com", "https://client.smartthings.com"):
-        for method in ("PUT", "PATCH"):
+    for host in ("https://client.smartthings.com",):
+        for method in ("PUT",):
             for b in bodies:
                 st_, j = await _st_try(method, f"{host}/devices/{did}/preferences", b,
                                        "application/vnd.smartthings+json;v=20170916")
-                tried.append(f"{method} {host.split('//')[1].split('.')[0]}: {st_} {str(j)[:80] if st_ >= 300 else ''}")
+                msg = ((j or {}).get("error") or {}) if isinstance(j, dict) else {}
+                detail = (msg.get("message") or "") + " " + json.dumps(msg.get("details") or "")[:200] if msg else str(j)[:80]
+                tried.append(f"{method} {host.split('//')[1].split('.')[0]}: {st_} {detail if st_ >= 300 else ''}")
                 if st_ < 300:
                     log.info("[admin] preferences of %s changed: %s", _label(d), ", ".join(values))
                     return {"device": _label(d), "changed": list(values), "tried": tried}
