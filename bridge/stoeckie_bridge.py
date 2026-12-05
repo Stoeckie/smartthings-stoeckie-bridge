@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-05m"
+VERSION = "2026-12-05n"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -9183,13 +9183,19 @@ async def admin_alexa_routine_put(a: dict[str, Any]) -> Any:
         raise ValueError("rule: a routine JSON with triggers and sequence")
     from urllib.parse import quote
     rid = rule.get("automationId")
-    if rid:
-        status, js = await _alexa_call("PUT", "/api/behaviors/v2/automations/" + quote(str(rid), safe=""), rule)
-    else:
-        status, js = await _alexa_call("POST", "/api/behaviors/v2/automations", rule)
+    # the Alexa web app writes routines to /api/behaviors/automations (v2 is read only); try both
+    tried = []
+    for base in ("/api/behaviors/automations", "/api/behaviors/v2/automations"):
+        if rid:
+            status, js = await _alexa_call("PUT", base + "/" + quote(str(rid), safe=""), rule)
+        else:
+            status, js = await _alexa_call("POST", base, rule)
+        tried.append(f"{base}: {status}")
+        if status not in (404, 405):
+            break
     log.info("[admin] Alexa routine %s %r: HTTP %s", "changed" if rid else "created", str(rule.get("name"))[:60], status)
     if status >= 300:
-        raise RuntimeError(f"Alexa: HTTP {status} {str(js)[:400]}")
+        raise RuntimeError(f"Alexa: HTTP {status} {str(js)[:400]} ({'; '.join(tried)})")
     return {"status": status, "answer": js if not isinstance(js, dict) else
             {k: js.get(k) for k in ("automationId", "name", "status") if k in js} or js}
 
