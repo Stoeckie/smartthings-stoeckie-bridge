@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-05o"
+VERSION = "2026-12-05p"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -9116,14 +9116,16 @@ def _echo_live() -> Any:
     return e
 
 
-async def _alexa_call(method: str, path: str, body: Any = None) -> tuple[int, Any]:
-    """An Alexa web API call with the session of the Echo part (website identity, as the Alexa web app)."""
+async def _alexa_call(method: str, path: str, body: Any = None, app: bool = False) -> tuple[int, Any]:
+    """An Alexa web API call with the session of the Echo part (website identity, or the Alexa app's with app)."""
     lg = _echo_live().login
     hdr = lg._headers.copy()
     csrf = next((c.value for c in lg.session.cookie_jar if c.key == "csrf"), None)
     if csrf:
         hdr["csrf"] = csrf
     hdr.update({"Accept": "application/json", "Content-Type": "application/json; charset=utf-8"})
+    if app:
+        hdr["User-Agent"] = EchoCloud.ALEXA_APP_UA
     async with lg.session.request(method, "https://alexa." + lg.url + path, json=body, headers=hdr, ssl=lg._ssl,
                                   timeout=aiohttp.ClientTimeout(total=30)) as r:
         txt = await r.text()
@@ -9193,13 +9195,16 @@ async def admin_alexa_routine_put(a: dict[str, Any]) -> Any:
     rid = rule.get("automationId")
     # the Alexa web app writes routines to /api/behaviors/automations (v2 is read only); try both
     tried = []
-    for base in ("/api/behaviors/automations", "/api/behaviors/v2/automations"):
-        if rid:
-            status, js = await _alexa_call("PUT", base + "/" + quote(str(rid), safe=""), rule)
-        else:
-            status, js = await _alexa_call("POST", base, rule)
-        tried.append(f"{base}: {status}")
-        if status not in (404, 405):
+    v1 = {k: v for k, v in rule.items() if k != "sequence"}
+    if "sequenceJson" not in v1 and rule.get("sequence"):
+        v1["sequenceJson"] = json.dumps(rule["sequence"])
+    base = "/api/behaviors/automations" + ("/" + quote(str(rid), safe="") if rid else "")
+    status, js = 0, None
+    for how, body, app in (("web", rule, False), ("app", rule, True), ("web sequenceJson", v1, False),
+                           ("app sequenceJson", v1, True)):
+        status, js = await _alexa_call("PUT" if rid else "POST", base, body, app)
+        tried.append(f"{how}: {status} {str(js)[:60]}")
+        if status < 300:
             break
     log.info("[admin] Alexa routine %s %r: HTTP %s", "changed" if rid else "created", str(rule.get("name"))[:60], status)
     if status >= 300:
