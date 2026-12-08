@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-05x"
+VERSION = "2026-12-08a"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -9097,6 +9097,59 @@ async def history_collect(max_pages: int = 3000) -> dict[str, int]:
     return {"pages": pages, "seen": seen, "added": added}
 
 
+# SmartThings' history API leaves some attributes out: not one battery event of any device was in history.db after
+# 14 days (8-12-2026), while the devices do report it. Those are read from the device status once an hour instead
+# and stored with the time SmartThings gives the value, so an unchanged value is not stored twice.
+HISTORY_SNAPSHOT_CAPS: tuple[str, ...] = ("battery",)
+HISTORY_SNAPSHOT_EVERY = 3600
+HISTORY_SNAPSHOT_WAIT = 0.5
+
+
+def _iso_ms(v: Any) -> int | None:
+    try:
+        when = dt.datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return int((when if when.tzinfo else when.replace(tzinfo=dt.timezone.utc)).timestamp() * 1000)
+
+
+async def history_snapshot(caps: tuple[str, ...] = HISTORY_SNAPSHOT_CAPS) -> dict[str, int]:
+    """Read the current value of the capabilities that the SmartThings history leaves out and store it as an event."""
+    h = await asyncio.to_thread(history_open)
+    c = await ST_CLOUD.load()
+    names: dict[str, dict] = {}
+    events: list[dict] = []
+    read = 0
+    for d in c.get("devices") or []:
+        dev = d.get("deviceId")
+        if not dev:
+            continue
+        for comp in d.get("components") or []:
+            ids = {x.get("id") for x in comp.get("capabilities") or []}
+            for cap in caps:
+                if cap not in ids:
+                    continue
+                try:
+                    st = await ST_CLOUD.call("GET", f"/devices/{dev}/components/{comp.get('id') or 'main'}/capabilities/{cap}/status") or {}
+                except Exception as ex:  # noqa: BLE001
+                    if "429" in str(ex):
+                        raise
+                    continue
+                read += 1
+                names[dev] = {"label": _label(d), "room": _room(c, d.get("roomId")), "type": d.get("type")}
+                for attr, x in st.items():
+                    if not isinstance(x, dict) or x.get("value") is None:
+                        continue
+                    ms = _iso_ms(x.get("timestamp"))
+                    if ms is None:
+                        continue
+                    events.append({"deviceId": dev, "component": comp.get("id") or "main", "capability": cap,
+                                   "attribute": attr, "epoch": ms, "value": x.get("value"), "unit": x.get("unit")})
+                await asyncio.sleep(HISTORY_SNAPSHOT_WAIT)
+    added = await asyncio.to_thread(h.add, events, names) if events else 0
+    return {"read": read, "added": added}
+
+
 # The private Alexa skill writes one JSON line per request to requests-YYYY-MM-DD.jsonl and keeps 7 days; the
 # folder is served read-only as a plain directory listing. Every request is copied into history.db (alexa_requests).
 ALEXA_REQ_URL = "https://home.stoeckel.nu/alexa-requests/"
@@ -9249,12 +9302,18 @@ async def history_loop() -> None:
     await asyncio.sleep(120)
     first = True
     last_prune = 0.0
+    last_snap = 0.0
     while True:
         try:
             if claude_cfg().get("history") and STCloud.configured():
                 r = await history_collect()
                 if first or r["pages"] > 20:
                     log.info("[history] %d new event(s) from %d page(s)", r["added"], r["pages"])
+                if time.time() - last_snap > HISTORY_SNAPSHOT_EVERY:
+                    last_snap = time.time()
+                    sn = await history_snapshot()
+                    if first:
+                        log.info("[history] battery of %d device(s) read, %d new value(s)", sn["read"], sn["added"])
                 first = False
                 gone = await asyncio.to_thread(history_open().expire_short)
                 if gone:

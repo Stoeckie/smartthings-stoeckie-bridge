@@ -77,3 +77,30 @@ def test_collect_pages_until_known(monkeypatch, tmp_path):
     assert r["added"] == 0 and len(calls) == 2
     assert sb.history_max_bytes({"claude": {"history_max_gb": 10}}) == 10 * 1024 ** 3
     assert sb.history_max_bytes({"claude": {"history_max_gb": "x"}}) == 10 * 1024 ** 3
+
+
+def test_snapshot_battery(monkeypatch, tmp_path):
+    """The SmartThings history has no battery events: the hourly snapshot stores the value with its own time."""
+    monkeypatch.setattr(sb, "HISTORY", sb.History(tmp_path / "h.db"))
+    monkeypatch.setattr(sb, "HISTORY_SNAPSHOT_WAIT", 0)
+    cloud = {"devices": [
+        {"deviceId": "r1", "label": "Nounou", "roomId": "k", "type": "LAN",
+         "components": [{"id": "main", "capabilities": [{"id": "switch"}, {"id": "battery"}]}]},
+        {"deviceId": "l1", "label": "Lamp", "components": [{"id": "main", "capabilities": [{"id": "switch"}]}]}],
+        "rooms": [{"roomId": "k", "name": "Kitchen"}]}
+    calls = []
+
+    class Cloud:
+        async def load(self):
+            return cloud
+
+        async def call(self, method, path):
+            calls.append(path)
+            return {"battery": {"value": 64, "unit": "%", "timestamp": "2026-12-08T13:04:15.681Z"},
+                    "quantity": {"value": None}, "type": {"value": None}}
+    monkeypatch.setattr(sb, "ST_CLOUD", Cloud())
+    r = asyncio.run(sb.history_snapshot())
+    assert calls == ["/devices/r1/components/main/capabilities/battery/status"] and r == {"read": 1, "added": 1}
+    assert asyncio.run(sb.history_snapshot())["added"] == 0          # same value, same time: not stored twice
+    got = sb.HISTORY.events("r1", 0)
+    assert [(e["attribute"], e["value"], e["epoch"]) for e in got] == [("battery", 64.0, 1796735055681)]
