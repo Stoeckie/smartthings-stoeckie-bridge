@@ -38,7 +38,7 @@ LAN API (default port 8787, LAN only; after pairing only requests signed with th
       velux_lock: lock | unlock | refresh | settings {poll_seconds}
       choice (a pick list, e.g. the heat plan): mode <option> | refresh
       net_switch (UniFi firewall policy): on | off | refresh (on = policy in its other state, back after X min)
-      protect_alarm (UniFi Protect alarm, from its webhook): refresh (state: at = ms of the last alarm, last = text)
+      protect_alarms (UniFi Protect alarms, from their webhook): refresh (state: at = ms of the last alarm, kind = button, last = text)
       rain:    refresh (VELUX gateway rain sensor)
       dishwasher / oven (Home Connect): on | off | stop | pause | resume (oven) | refresh
       tuya_thermostat / tuya_heater (Tuya, local): on | off | setpoint (C) | mode (off heat auto eco away ...)
@@ -47,7 +47,7 @@ LAN API (default port 8787, LAN only; after pairing only requests signed with th
                humid_hours} (state: raining, rainRate mm/h, minutesUntilRain, minutesOfRain, intensity, summary,
                dewPointNow, dewPointMax and dewPointMaxAt over the next humid_hours hours, humidSummary; windSpeed, windGust (km/h) and windDirection now)
   POST /stbridge/buienradar               body {"enabled": true} (from the bridge device)
-  POST /protect/alarm/<secret>[/<name>]   webhook of a UniFi Protect alarm (Alarm Manager) -> device protect_alarm
+  POST /protect/alarm (Bearer <secret>) or /protect/alarm/<secret>[/<name>]   webhook of a UniFi Protect alarm -> protect_alarms
   GET  /stbridge/irobot/<blid>[?refresh=1] -> {"name", "favorites": [{name, id, command, params}], "updated"}
   POST /stbridge/srp                      body {"nonce", "box"} (signed and encrypted, paired hubs only)
       One SRP step of a HomeKit pairing for an Edge driver on the hub (e.g. Somfy (HomeKit local)): the hub
@@ -87,7 +87,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-09b"
+VERSION = "2026-12-09c"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -1138,27 +1138,50 @@ class UnifiFirewall:
 
 # ---------------------------------------------------------------- UniFi Protect alarms (webhook of the Alarm Manager)
 # An alarm in UniFi Protect (Alarm Manager) can call a webhook: a fixed address that a hub driver cannot offer (an
-# Edge driver only gets a random port). The bridge has a fixed port: it receives the webhook and shows every alarm as
-# its own device "Protect Alarm <name>" (button pushed + motion for 30 s), so a routine per alarm is enough and all
-# conditions (camera, line, zone, object, known plate or face, schedule) stay in Protect.
-# Address: http://<bridge>:<port>/protect/alarm/<secret>  (POST with Protect's JSON, or GET .../<secret>/<name>).
-# The secret is made on the setup page and is never logged.
+# Edge driver only gets a random port). The bridge has a fixed port and shows all alarms on ONE device
+# "Protect Alarms" with a button per kind (known vehicle, known face, glass break, smoke, door, leak, site ...), so
+# one webhook (or one per Protect category) is enough and a routine per kind is all you make in SmartThings.
+# What the Protect driver already has (person, vehicle, animal per camera) does not need this.
+# Address: http://<bridge>:<port>/protect/alarm with "Authorization: Bearer <secret>" (Protect: Authentication
+# Bearer), or http://<bridge>:<port>/protect/alarm/<secret>. The secret is made on the setup page, never logged.
 
 PROTECT: dict[str, Any] = {"last": None, "count": 0, "wrong": 0}
+PROTECT_ID = "protect-alarms"
+
+# (component in the driver, label, pattern on the trigger key); first match wins, the rest is "other"
+PROTECT_KINDS: list[tuple[str, str, str]] = [
+    ("knownVehicle", "Known vehicle", r"plate|vehicle.?of.?interest|known.?vehicle|lpr"),
+    ("knownFace", "Known face", r"face|person.?of.?interest|known.?(person|face)"),
+    ("glassBreak", "Glass break", r"glass"),
+    ("smokeCo", "Smoke or CO alarm", r"smoke|cmonx|carbon|(^|[^a-z])co([^a-z]|$)|coalarm"),
+    ("siren", "Siren", r"siren"),
+    ("burglar", "Burglar", r"burglar"),
+    ("sound", "Other sound", r"horn|bark|speak|baby|audio|sound|alrm"),
+    ("waterLeak", "Water leak", r"leak|water"),
+    ("doorWindow", "Door or window", r"open|close|entry|window|contact|door(?!bell)"),
+    ("sensor", "Sensor", r"battery|extreme|temperat|humid|tamper|sensor"),
+    ("site", "Site", r"device|offline|online|update|admin|adopt|discover|limit|geofence|application|setting|issue"),
+    ("detection", "Detection (line, zone)", r"person|vehicle|animal|package|motion|line|zone|loiter|ring|idle|count|speed"),
+]
 
 
-def protect_slug(name: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:40] or "alarm"
+def protect_kind(key: str) -> str:
+    k = (key or "").lower()
+    for comp, _label, pat in PROTECT_KINDS:
+        if re.search(pat, k):
+            return comp
+    return "other"
 
 
-def protect_alarm_info(body: Any, path_name: str | None = None) -> tuple[str, str]:
-    """(alarm name, short description) from the JSON Protect sends: alarm.name and the first trigger."""
+def protect_alarm_info(body: Any, path_name: str | None = None) -> tuple[str, str, str]:
+    """(alarm name, kind = component, short description) from the JSON Protect sends."""
     alarm = body.get("alarm") if isinstance(body, dict) else None
     alarm = alarm if isinstance(alarm, dict) else {}
     name = str(alarm.get("name") or path_name or "Protect alarm").strip()[:50] or "Protect alarm"
     trigs = alarm.get("triggers") if isinstance(alarm.get("triggers"), list) else []
     t = trigs[0] if trigs and isinstance(trigs[0], dict) else {}
-    parts = [str(t.get("key") or "")]
+    key = str(t.get("key") or "")
+    parts = [key]
     group = t.get("group") if isinstance(t.get("group"), dict) else {}
     val = t.get("value") or group.get("name")
     if val:
@@ -1167,41 +1190,34 @@ def protect_alarm_info(body: Any, path_name: str | None = None) -> tuple[str, st
     parts += [w for w in ("line", "zone", "loiter") if zones.get(w)]
     if t.get("device"):
         parts.append("camera " + str(t["device"])[-6:])
-    return name, ", ".join(x for x in parts if x)[:100]
+    kind = protect_kind(key) if key else protect_kind(name)
+    return name, kind, ", ".join(x for x in parts if x)[:100]
 
 
 async def protect_command(cmd: str, value: Any) -> None:
-    """A Protect alarm has nothing to command (refresh from SmartThings is fine)."""
+    """Nothing to command (refresh from SmartThings is fine)."""
 
 
-def protect_register(name: str, last: str = "", at: int = 0) -> str:
-    dev_id = "protect-alarm-" + protect_slug(name)
-    REG.upsert(dev_id, "protect_alarm", "Protect Alarm " + name, {"at": at, "last": last}, True, protect_command)
-    return dev_id
+def protect_register(state: dict[str, Any] | None = None) -> str:
+    REG.upsert(PROTECT_ID, "protect_alarms", "Protect Alarms", state or {"at": 0, "kind": "", "last": ""}, True,
+               protect_command)
+    return PROTECT_ID
 
 
 def protect_restore(cfg: dict[str, Any]) -> None:
-    """Known alarms come back after a bridge restart (with at 0: the driver does not see that as an alarm)."""
-    for name in ((cfg.get("protect") or {}).get("alarms") or {}).values():
-        if isinstance(name, str) and name:
-            protect_register(name)
+    """After a bridge restart the device is back with at 0 (the driver does not see that as an alarm)."""
+    if (cfg.get("protect") or {}).get("token"):
+        protect_register()
 
 
 def protect_fire(body: Any, path_name: str | None = None) -> str:
-    name, what = protect_alarm_info(body, path_name)
-    cfg = load_config()
-    p = cfg.setdefault("protect", {})
-    alarms = p.setdefault("alarms", {})
-    if alarms.get(protect_slug(name)) != name:
-        if len(alarms) >= 100 and protect_slug(name) not in alarms:
-            raise ValueError("too many alarms (100)")
-        alarms[protect_slug(name)] = name
-        save_config(cfg)
+    name, kind, what = protect_alarm_info(body, path_name)
     stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-    dev_id = protect_register(name, (stamp + " " + what).strip(), int(time.time() * 1000))
-    PROTECT.update(last=f"{stamp} {name}" + (f" ({what})" if what else ""), count=PROTECT["count"] + 1)
-    log.info("[protect] alarm '%s'%s", name, f" ({what})" if what else "")
-    return dev_id
+    last = f"{stamp} {name}" + (f" ({what})" if what else "")
+    protect_register({"at": int(time.time() * 1000), "kind": kind, "last": last})
+    PROTECT.update(last=f"{last} -> {kind}", count=PROTECT["count"] + 1)
+    log.info("[protect] alarm '%s' -> %s%s", name, kind, f" ({what})" if what else "")
+    return PROTECT_ID
 
 
 # ---------------------------------------------------------------- iRobot account (favorites for the Roomba driver)
@@ -5246,16 +5262,18 @@ application, no access from the cloud. {unifi_saved}</p>
 <p class="top"><a href="#top">&#x2039; Back to the overview</a></p></div>
 <div class="card part" id="protect"><h3>UniFi Protect alarms (local, optional)</h3>
 {st_protect}
-<p>Every alarm you make in UniFi Protect (<b>Alarm Manager</b>: camera, line or zone, person, vehicle, a known license
-plate or face, a schedule) can become a device in SmartThings: <b>Protect Alarm</b> + the alarm name, with a button
-that is pushed each time the alarm goes off (and motion for 30 s). One routine per alarm is enough; all conditions
-stay in Protect.</p>
-<p>In Protect, add the action <b>Webhook</b> to the alarm, method POST, with this address. The device appears in
-SmartThings the first time the alarm goes off (within about 10 seconds).</p>
-<p class="hint">{protect_url}</p>
+<p>Alarms you make in UniFi Protect (<b>Alarm Manager</b>) come in on one device in SmartThings: <b>Protect Alarms</b>,
+with a button per kind: known vehicle, known face, glass break, smoke or CO, siren, burglar, other sound, water leak,
+door or window, sensor, detection (line, zone), site, other. Each alarm pushes its button; make one routine per
+button you want. Person, vehicle and animal per camera are already in the Protect driver: no alarm needed for those.</p>
+<p>In Protect, add the action <b>Webhook</b> (Custom Webhook) to the alarm, method POST, address
+<b>{protect_base}</b>, Authentication <b>Bearer</b> with this secret:</p>
+<p class="hint">{protect_secret}</p>
+<p class="hint">Or without Authentication, the address with the secret in it: {protect_url}</p>
+<p>All alarms can use the same address. The device appears in SmartThings within about 10 seconds.</p>
 <form method="post"><input type="hidden" name="section" value="protect">
 <button type="submit">{protect_button}</button></form>
-<p class="hint">A new address replaces the old one: change it in every alarm in Protect.</p>
+<p class="hint">A new secret replaces the old one: change it in every alarm in Protect.</p>
 <p class="top"><a href="#top">&#x2039; Back to the overview</a></p></div>
 <h2 class="g">Car</h2>
 <div class="card part" id="skoda"><h3>Škoda</h3>
@@ -5543,13 +5561,11 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
 
         # UniFi Protect alarms
         pr = cfg.get("protect") or {}
-        known = sorted(((pr.get("alarms") or {}).values()))
         if not pr.get("token"):
             summary, lines = "not set up", []
         else:
-            summary = f"webhook on, {len(known)} alarm(s)"
+            summary = f"webhook on, {PROTECT['count']} alarm(s) since the bridge started"
             lines = ([f"Last: {PROTECT['last']}"] if PROTECT["last"] else ["No alarm received since the bridge started"])
-            lines += [f"Protect Alarm {n}" for n in known]
         out.append(("protect", "UniFi Protect alarms", summary, lines))
 
         # Rain radar
@@ -5729,21 +5745,26 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
                 'come back here by yourself and the status above says connected.</p>'
                 '<a class="btn" href="' + html.escape(str(ECHO_LOGIN["url"])) + '">Log in at Amazon</a>')
 
-    def protect_url(req) -> str:
+    def protect_url(req, part: str = "url") -> str:
         cfg = load_config()
         tok = (cfg.get("protect") or {}).get("token")
         if not tok:
             return "Turn it on below to get the address."
-        return html.escape(f"http://{req.url.host or '<bridge IP>'}:{int(cfg.get('port', 8787))}/protect/alarm/{tok}")
+        base = f"http://{req.url.host or '<bridge IP>'}:{int(cfg.get('port', 8787))}/protect/alarm"
+        return html.escape({"base": base, "secret": tok}.get(part, f"{base}/{tok}"))
 
     async def protect_hook(req):
-        """Webhook of a UniFi Protect alarm (Alarm Manager): POST with Protect's JSON, or GET .../<name>."""
+        """Webhook of a UniFi Protect alarm: POST with Protect's JSON (or GET .../<name>); the secret in the
+        Authorization header (Bearer) or in the path."""
         tok = (load_config().get("protect") or {}).get("token") or ""
         given = req.match_info.get("token", "")
-        if not tok or not hmac.compare_digest(given.encode(), tok.encode()):
+        if not given:
+            auth = req.headers.get("Authorization", "")
+            given = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
+        if not tok or not given or not hmac.compare_digest(given.encode(), tok.encode()):
             PROTECT["wrong"] += 1
             if PROTECT["wrong"] in (1, 10, 100, 1000):
-                log.warning("[protect] webhook with a wrong or old address from %s (%d times)", req.remote,
+                log.warning("[protect] webhook with a wrong or old secret from %s (%d times)", req.remote,
                             PROTECT["wrong"])
             return web.Response(status=404)
         body = None
@@ -5753,10 +5774,7 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
                 body = json.loads(raw or b"null")
             except ValueError:
                 body = None
-        try:
-            protect_fire(body, req.match_info.get("name"))
-        except ValueError as ex:
-            return web.Response(status=429, text=str(ex))
+        protect_fire(body, req.match_info.get("name"))
         return web.Response(status=204)
 
     async def setup_get(req):
@@ -5816,7 +5834,9 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
                     f'<option value="{d}"{" selected" if d == echo_url else ""}>{d}</option>' for d in ECHO_DOMAINS))
                 .replace("{echo_link}", echo_link())
                 .replace("{protect_url}", protect_url(req))
-                .replace("{protect_button}", "Make a new address" if (load_config().get("protect") or {}).get("token")
+                .replace("{protect_base}", protect_url(req, "base"))
+                .replace("{protect_secret}", protect_url(req, "secret"))
+                .replace("{protect_button}", "Make a new secret" if (load_config().get("protect") or {}).get("token")
                          else "Turn on and make the address")
                 .replace("{echo_s1}", " done" if ECHO_LOGIN.get("proxy") is not None and not ECHO_LOGIN.get("done") else "")
                 .replace("{echo_s1_open}", "" if ECHO_LOGIN.get("proxy") is not None and not ECHO_LOGIN.get("done")
@@ -6151,7 +6171,7 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
             pr["token"] = secrets.token_urlsafe(24)
             save_config(cfg)
             PROTECT["wrong"] = 0
-            log.info("[setup] UniFi Protect webhook address made")
+            log.info("[setup] UniFi Protect webhook secret made")
         elif section == "fglair":
             f = cfg.setdefault("fglair", {})
             f["username"] = str(form.get("username", "")).strip()
@@ -6372,6 +6392,7 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
     app.router.add_post("/stbridge/devices/{dev_id}/command", command)
     app.router.add_get("/stbridge/irobot/{blid}", irobot)
     app.router.add_post("/stbridge/buienradar", buienradar_set)
+    app.router.add_route("*", "/protect/alarm", protect_hook)
     app.router.add_route("*", "/protect/alarm/{token}", protect_hook)
     app.router.add_route("*", "/protect/alarm/{token}/{name}", protect_hook)
     return app
@@ -6485,7 +6506,7 @@ async def demo_devices() -> None:
         if cmd == "mode" and value in choice["modes"]:
             choice["mode"] = value
         REG.upsert("demo-choice", "choice", "Demo heat plan", choice, True, demo_choice)
-        protect_register("Demo")
+        protect_register()
 
     await demo_choice("refresh", None)
     rain = rain_summary([0.0] * 4 + [0.5, 1.2, 0.8] + [0.0] * 17)

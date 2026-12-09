@@ -234,25 +234,29 @@ Setup:
 
 ## UniFi Protect alarms, local
 
-Every alarm you make in UniFi Protect's **Alarm Manager** can become a device in SmartThings: **Protect Alarm** + the
-alarm name, with a **button that is pushed** each time the alarm goes off (and motion for 30 seconds, to see it on the
-dashboard). All conditions stay in Protect: which camera, a line crossing or a zone, person, vehicle or animal, a known
-license plate or face, a schedule. In SmartThings one routine per alarm is enough ("If Protect Alarm Driveway is
-pushed, then ...").
+Alarms from UniFi Protect's **Alarm Manager** come in on **one device** in SmartThings, **Protect Alarms**, with a
+**button per kind**: known vehicle, known face, glass break, smoke or CO, siren, burglar, other sound, water leak, door
+or window, sensor, detection (line, zone), site, other. The main button ("Any alarm") is pushed for every alarm, plus
+motion for 30 seconds. In SmartThings make one routine per button you want ("If Protect Alarms, Known vehicle is
+pushed, then ..."). All conditions stay in Protect: camera, line or zone, a known plate or face, a schedule.
+
+Person, vehicle and animal per camera are already in the Protect driver: you need no alarm for those. The webhook adds
+what the Protect API does not give: known plates and faces, sounds, Sense sensors, site events and Protect's own filters.
 
 Why the bridge: Protect sends an alarm as a webhook to a fixed address. A SmartThings Edge driver only gets a random
 port, so it cannot receive it; the bridge has a fixed port.
 
-1. On the setup page, part **UniFi Protect alarms**, press **Turn on and make the address**. The page shows
-   `http://<bridge>:<port>/protect/alarm/<secret>`.
-2. In UniFi Protect: Alarm Manager, your alarm, **add action Webhook**, method POST, that address.
-3. The device appears in SmartThings the first time the alarm goes off; after that the button is pushed within about
-   10 seconds (the poll interval of the bridge device).
+1. On the setup page, part **UniFi Protect alarms**, press **Turn on and make the address**.
+2. In UniFi Protect: Alarm Manager, your alarm, action **Webhook**, **Custom Webhook**, method POST, address
+   `http://<bridge>:<port>/protect/alarm`, Authentication **Bearer** with the secret from the setup page. (Or without
+   Authentication: `http://<bridge>:<port>/protect/alarm/<secret>`.)
+3. Protect has one trigger category per alarm (Cameras, Doors, Sensors, Site): make one alarm per category you want,
+   all with the same address. The bridge picks the button from the trigger in the alarm.
+4. The device appears in SmartThings within about 10 seconds.
 
-The address contains a secret: only a request with it is accepted, others get 404 (and are counted in the log, the
-secret itself is never logged). A new address (button on the setup page) replaces the old one, so change it in every
-alarm. GET `.../<secret>/<name>` also works, for tools that cannot send a body. A bridge restart keeps the known alarms
-and does not push their buttons again.
+Only requests with the secret are accepted, others get 404 (counted in the log; the secret is never logged). A new
+secret (setup page) replaces the old one, so change it in every alarm. A bridge restart does not push buttons again.
+Kinds are picked from the trigger key; an unknown key goes to **Other**.
 
 ## Offline notification
 

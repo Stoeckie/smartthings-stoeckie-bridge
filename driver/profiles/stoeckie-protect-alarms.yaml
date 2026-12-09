@@ -1,0 +1,104 @@
+name: stoeckie-protect-alarms
+components:
+  - id: main
+    label: Any alarm
+    capabilities:
+      - id: button
+        version: 1
+      - id: motionSensor
+        version: 1
+      - id: refresh
+        version: 1
+    categories:
+      - name: MotionSensor
+  - id: knownVehicle
+    label: Known vehicle
+    capabilities:
+      - id: button
+        version: 1
+    categories:
+      - name: RemoteController
+  - id: knownFace
+    label: Known face
+    capabilities:
+      - id: button
+        version: 1
+    categories:
+      - name: RemoteController
+  - id: glassBreak
+    label: Glass break
+    capabilities:
+      - id: button
+        version: 1
+    categories:
+      - name: RemoteController
+  - id: smokeCo
+    label: Smoke or CO alarm
+    capabilities:
+      - id: button
+        version: 1
+    categories:
+      - name: RemoteController
+  - id: siren
+    label: Siren
+    capabilities:
+      - id: button
+        version: 1
+    categories:
+      - name: RemoteController
+  - id: burglar
+    label: Burglar
+    capabilities:
+      - id: button
+        version: 1
+    categories:
+      - name: RemoteController
+  - id: sound
+    label: Other sound
+    capabilities:
+      - id: button
+        version: 1
+    categories:
+      - name: RemoteController
+  - id: waterLeak
+    label: Water leak
+    capabilities:
+      - id: button
+        version: 1
+    categories:
+      - name: RemoteController
+  - id: doorWindow
+    label: Door or window
+    capabilities:
+      - id: button
+        version: 1
+    categories:
+      - name: RemoteController
+  - id: sensor
+    label: Sensor
+    capabilities:
+      - id: button
+        version: 1
+    categories:
+      - name: RemoteController
+  - id: detection
+    label: Detection
+    capabilities:
+      - id: button
+        version: 1
+    categories:
+      - name: RemoteController
+  - id: site
+    label: Site
+    capabilities:
+      - id: button
+        version: 1
+    categories:
+      - name: RemoteController
+  - id: other
+    label: Other
+    capabilities:
+      - id: button
+        version: 1
+    categories:
+      - name: RemoteController

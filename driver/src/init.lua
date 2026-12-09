@@ -92,7 +92,7 @@ local cosock = require "cosock"
 local api = require "bridge_api"
 local sha = require "sha512"
 
-local BUILD = "2026-12-09a"
+local BUILD = "2026-12-09b"
 local FAST_POLL_SECS = 2
 local FAST_POLL_FOR = 40
 local SCAN_CONCURRENCY = 16
@@ -138,10 +138,10 @@ local PROFILE = { dryer = "stoeckie-dryer", window = "stoeckie-window", sensor =
                   washer = "stoeckie-washer-v4", tv = "stoeckie-tv",
                   tuya_thermostat = "stoeckie-tuya-thermostat", tuya_heater = "stoeckie-tuya-heater",
                   echo = "stoeckie-echo", net_switch = "stoeckie-net-switch", choice = "stoeckie-choice",
-                  protect_alarm = "stoeckie-protect-alarm" }
+                  protect_alarm = "stoeckie-protect-alarm", protect_alarms = "stoeckie-protect-alarms" }
 local MANUFACTURER = { dryer = "AEG", aircon = "Fujitsu", car = "Skoda", dishwasher = "Home Connect", oven = "Home Connect",
                        washer = "Samsung", tv = "Samsung", tuya_thermostat = "Tuya", tuya_heater = "Tuya", echo = "Amazon",
-                       net_switch = "Ubiquiti", choice = "Stoeckie", protect_alarm = "Ubiquiti" }
+                       net_switch = "Ubiquiti", choice = "Stoeckie", protect_alarm = "Ubiquiti", protect_alarms = "Ubiquiti" }
 
 -- bridge value <-> SmartThings value
 local AC_MODE_TO_ST = { auto = "auto", cool = "cool", dry = "dry", fan = "fanOnly", heat = "heat", minheat = "minHeat" }
@@ -743,6 +743,49 @@ local function emit_protect_alarm(dev, s)
   end)
 end
 
+-- UniFi Protect alarms on one device (2026-12-09b): a button per kind (components), main = any alarm + motion 30 s.
+-- The bridge stamps the time (at) and the kind (component id). First time seen after a start: only remembered.
+local PROTECT_KINDS = { "knownVehicle", "knownFace", "glassBreak", "smokeCo", "siren", "burglar", "sound", "waterLeak", "doorWindow", "sensor", "detection", "site", "other" }
+local function emit_protect_alarms(dev, s)
+  if dev:get_field("alarm_values") == nil then
+    dev:set_field("alarm_values", true)
+    pcall(function()
+      dev:emit_event(capabilities.button.supportedButtonValues({ "pushed" }, { visibility = { displayed = false } }))
+      dev:emit_event(capabilities.button.numberOfButtons({ value = 1 }, { visibility = { displayed = false } }))
+      for _, id in ipairs(PROTECT_KINDS) do
+        local c = dev.profile.components[id]
+        if c then
+          dev:emit_component_event(c, capabilities.button.supportedButtonValues({ "pushed" }, { visibility = { displayed = false } }))
+          dev:emit_component_event(c, capabilities.button.numberOfButtons({ value = 1 }, { visibility = { displayed = false } }))
+        end
+      end
+    end)
+    try_emit(dev, function() return capabilities.motionSensor.motion.inactive() end)
+  end
+  local at = tonumber(s.at)
+  if not at then return end
+  local last = dev:get_field("alarm_at")
+  if last == nil then
+    dev:set_field("alarm_at", at, { persist = true })
+    return
+  end
+  if at == last or at <= 0 then return end
+  dev:set_field("alarm_at", at, { persist = true })
+  log.info("[stbridge] " .. tostring(dev.label) .. ": " .. tostring(s.kind or "") .. " " .. tostring(s.last or ""))
+  local ok, err = pcall(function()
+    dev:emit_event(capabilities.button.button.pushed({ state_change = true }))
+    local c = dev.profile.components[s.kind or ""] or dev.profile.components.other
+    if c then dev:emit_component_event(c, capabilities.button.button.pushed({ state_change = true })) end
+  end)
+  if not ok then log.warn("[stbridge] " .. tostring(dev.label) .. ": " .. tostring(err)) end
+  try_emit(dev, function() return capabilities.motionSensor.motion.active() end)
+  dev.thread:call_with_delay(30, function()
+    if dev:get_field("alarm_at") == at then
+      try_emit(dev, function() return capabilities.motionSensor.motion.inactive() end)
+    end
+  end)
+end
+
 -- choice (a list to pick from, e.g. the heat plan): mode = the pick, modes = what can be picked
 local function emit_choice(dev, s)
   if type(s.modes) == "table" and #s.modes > 0 then
@@ -1024,7 +1067,8 @@ local EMIT = { dryer = emit_dryer, window = emit_window, sensor = emit_sensor, a
                velux_lock = emit_velux_lock, rain = emit_rain,
                rainradar = emit_rainradar, dishwasher = emit_dishwasher, oven = emit_oven, washer = emit_washer,
   tv = emit_tv, tuya_thermostat = emit_tuya_thermostat, tuya_heater = emit_tuya_heater, echo = emit_echo,
-  net_switch = emit_net_switch, choice = emit_choice, protect_alarm = emit_protect_alarm }
+  net_switch = emit_net_switch, choice = emit_choice, protect_alarm = emit_protect_alarm,
+  protect_alarms = emit_protect_alarms }
 
 -- polling -------------------------------------------------------------------------
 
@@ -1067,6 +1111,7 @@ local function child_profile(key, device)
   end
   if key:match("^unifi%-") or key == "demo-netswitch" then return PROFILE.net_switch end
   if key:match("^choice%-") or key == "demo-choice" then return PROFILE.choice end
+  if key == "protect-alarms" then return PROFILE.protect_alarms end
   if key:match("^protect%-alarm%-") then return PROFILE.protect_alarm end
   if key:match("^samsung%-") or key == "demo-washer" then return PROFILE.washer end
   -- -v2: program list, start button, oven temperature and cooking time; -v3: same, a profile switch makes app 1.8.54

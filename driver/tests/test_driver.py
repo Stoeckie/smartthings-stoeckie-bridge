@@ -87,7 +87,9 @@ function NEW_DEVICE(info)
                                          rain = { id = "rain" }, graph = { id = "graph" },
                                          dewNow = { id = "dewNow" }, dewMax = { id = "dewMax" },
                                          verticalSwing = { id = "verticalSwing" }, horizontalSwing = { id = "horizontalSwing" },
-                                         floor = { id = "floor" }, childLock = { id = "childLock" } } },
+                                         floor = { id = "floor" }, childLock = { id = "childLock" },
+                                         knownVehicle = { id = "knownVehicle" }, glassBreak = { id = "glassBreak" },
+                                         other = { id = "other" } } },
               manufacturer = info.manufacturer, profile_name = info.profile }
   function d:get_field(k) return self.fields[k] end
   -- like the hub: a persisted table comes back as a proxy: fields can be read, but next() and pairs() see
@@ -1028,7 +1030,7 @@ def test_choice_flow(bridge):
 
 
 def test_protect_alarm_flow():
-    """A Protect alarm device: no replay of the last alarm at a start; a new alarm pushes the button once."""
+    """Protect Alarms: no replay at a start; a new alarm pushes main + the button of its kind once (Bearer)."""
     secret = "s" * 32
     port, p = start_bridge(extra={"protect": {"token": secret}})
     try:
@@ -1044,22 +1046,24 @@ def test_protect_alarm_flow():
           DRIVER.lifecycle_handlers.init(DRIVER_OBJ, PARENT)
           DRIVER.capability_handlers.refresh.refresh(DRIVER_OBJ, PARENT)
           DRIVER.capability_handlers.refresh.refresh(DRIVER_OBJ, PARENT)
-          for _, d in ipairs(DEVICES) do if d.parent_assigned_child_key == "protect-alarm-demo" then AL = d end end
+          for _, d in ipairs(DEVICES) do if d.parent_assigned_child_key == "protect-alarms" then AL = d end end
         ''')
         al = lua.eval("AL")
-        assert al is not None and al.profile_name == "stoeckie-protect-alarm"
+        assert al is not None and al.profile_name == "stoeckie-protect-alarms"
 
-        def pushes():
-            return [al.events[i].path for i in range(1, len(al.events) + 1)].count("cap.button.button.pushed")
-        assert pushes() == 0
-        body = json.dumps({"alarm": {"name": "Demo", "triggers": [{"key": "person", "device": "AABBCC"}]}})
-        st, _, _ = py_http("POST", f"http://127.0.0.1:{port}/protect/alarm/{secret}", body)
+        def pushes(comp):
+            return [(al.events[i].comp, al.events[i].path) for i in range(1, len(al.events) + 1)].count(
+                (comp, "cap.button.button.pushed"))
+        assert pushes("main") == 0
+        body = json.dumps({"alarm": {"name": "Car", "triggers": [{"key": "license_plate_known", "device": "AABBCC"}]}})
+        st, _, _ = py_http("POST", f"http://127.0.0.1:{port}/protect/alarm", body, json.dumps({"Authorization": "Bearer " + secret}))
         assert st == 204
         lua.execute("DRIVER.capability_handlers.refresh.refresh(DRIVER_OBJ, PARENT)")
-        assert pushes() == 1 and al.latest["main:cap.motionSensor.motion.active"] is not None
+        assert pushes("main") == 1 and pushes("knownVehicle") == 1
+        assert al.latest["main:cap.motionSensor.motion.active"] is not None
         lua.execute("DRIVER.capability_handlers.refresh.refresh(DRIVER_OBJ, PARENT)")
-        assert pushes() == 1                                    # same alarm: no second push
-        st, _, _ = py_http("POST", f"http://127.0.0.1:{port}/protect/alarm/wrong", body)
+        assert pushes("main") == 1                              # same alarm: no second push
+        st, _, _ = py_http("POST", f"http://127.0.0.1:{port}/protect/alarm", body, json.dumps({"Authorization": "Bearer wrong"}))
         assert st == 404
     finally:
         p.terminate()
