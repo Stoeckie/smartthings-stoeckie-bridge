@@ -232,6 +232,28 @@ Setup:
 3. Choose a policy, the minutes and (optional) a name, **Add switch**. Only policies the Network API gives an id are listed. Seen on Network 10.6: own policies without an id (most likely the rules that were traffic rules before the switch to the zone-based firewall); those can not be switched this way. Make such a rule again as a new policy in the Policy Table (same devices, same action) and remove the old one.
 4. The switch appears in SmartThings at the next poll of the Edge driver.
 
+## UniFi Protect alarms, local
+
+Every alarm you make in UniFi Protect's **Alarm Manager** can become a device in SmartThings: **Protect Alarm** + the
+alarm name, with a **button that is pushed** each time the alarm goes off (and motion for 30 seconds, to see it on the
+dashboard). All conditions stay in Protect: which camera, a line crossing or a zone, person, vehicle or animal, a known
+license plate or face, a schedule. In SmartThings one routine per alarm is enough ("If Protect Alarm Driveway is
+pushed, then ...").
+
+Why the bridge: Protect sends an alarm as a webhook to a fixed address. A SmartThings Edge driver only gets a random
+port, so it cannot receive it; the bridge has a fixed port.
+
+1. On the setup page, part **UniFi Protect alarms**, press **Turn on and make the address**. The page shows
+   `http://<bridge>:<port>/protect/alarm/<secret>`.
+2. In UniFi Protect: Alarm Manager, your alarm, **add action Webhook**, method POST, that address.
+3. The device appears in SmartThings the first time the alarm goes off; after that the button is pushed within about
+   10 seconds (the poll interval of the bridge device).
+
+The address contains a secret: only a request with it is accepted, others get 404 (and are counted in the log, the
+secret itself is never logged). A new address (button on the setup page) replaces the old one, so change it in every
+alarm. GET `.../<secret>/<name>` also works, for tools that cannot send a body. A bridge restart keeps the known alarms
+and does not push their buttons again.
+
 ## Offline notification
 
 SmartThings has no routine trigger for "device offline". The Stoeckie Bridge device therefore has a **Connection** status (Connected or Offline). Make a routine to get a message:

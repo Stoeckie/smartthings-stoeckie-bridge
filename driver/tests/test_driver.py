@@ -55,7 +55,7 @@ for _, id in ipairs({ "windowShade", "windowShadeLevel", "refresh", "dryerOperat
                       "ovenSetpoint", "temperatureMeasurement", "remoteControlStatus",
                       "thermostatHeatingSetpoint", "thermostatMode", "thermostatOperatingState", "speechSynthesis",
                       "silvervalley08660.alexaVoice", "silvervalley08660.alexaControl", "mediaPlayback",
-                      "mediaTrackControl", "mode" }) do caps[id].ID = id end
+                      "mediaTrackControl", "mode", "button", "motionSensor" }) do caps[id].ID = id end
 package.loaded["st.capabilities"] = caps
 package.loaded["st.driver"] = function(name, tmpl) DRIVER = tmpl; return { run = function() end } end
 package.loaded["log"] = { info = function(m) print("I " .. m) end, warn = function(m) print("W " .. m) end,
@@ -126,11 +126,11 @@ def free_port():
 TEST_TOKEN = "7" * 64
 
 
-def start_bridge(paired=True):
+def start_bridge(paired=True, extra=None):
     """The LAN API is closed until a hub is paired: the shared bridge starts paired with TEST_TOKEN."""
     data = tempfile.mkdtemp()
     port = free_port()
-    cfg = {"port": port, "bridge_id": "test1"}
+    cfg = {"port": port, "bridge_id": "test1", **(extra or {})}
     if paired:
         cfg.update(api_token=TEST_TOKEN, api_paired=True)
     pathlib.Path(data, "config.json").write_text(json.dumps(cfg))
@@ -1025,3 +1025,42 @@ def test_choice_flow(bridge):
         return next(d for d in devs if d["id"] == "demo-choice")["state"]
     lua.execute('DRIVER.capability_handlers.mode.setMode(DRIVER_OBJ, CH, {component = "main", args = {mode = "Fire"}})')
     assert state()["mode"] == "Fire"
+
+
+def test_protect_alarm_flow():
+    """A Protect alarm device: no replay of the last alarm at a start; a new alarm pushes the button once."""
+    secret = "s" * 32
+    port, p = start_bridge(extra={"protect": {"token": secret}})
+    try:
+        lua = lua53.LuaRuntime(unpack_returned_tuples=True)
+        lua.execute(f'package.path = "{SRC}/?.lua;{HERE}/?.lua;" .. package.path')
+        lua.globals().py_http = py_http
+        lua.execute(HARNESS)
+        lua.execute(f'dofile("{SRC}/init.lua")')
+        lua.execute("math.randomseed(%d)" % random.randrange(1 << 30))
+        lua.execute(f'''
+          PARENT = NEW_DEVICE({{ id = "p1", label = "Bridge", device_network_id = "stbridge-test1",
+                                preferences = {{ ipAddress = "127.0.0.1", port = "{port}" }} }})
+          DRIVER.lifecycle_handlers.init(DRIVER_OBJ, PARENT)
+          DRIVER.capability_handlers.refresh.refresh(DRIVER_OBJ, PARENT)
+          DRIVER.capability_handlers.refresh.refresh(DRIVER_OBJ, PARENT)
+          for _, d in ipairs(DEVICES) do if d.parent_assigned_child_key == "protect-alarm-demo" then AL = d end end
+        ''')
+        al = lua.eval("AL")
+        assert al is not None and al.profile_name == "stoeckie-protect-alarm"
+
+        def pushes():
+            return [al.events[i].path for i in range(1, len(al.events) + 1)].count("cap.button.button.pushed")
+        assert pushes() == 0
+        body = json.dumps({"alarm": {"name": "Demo", "triggers": [{"key": "person", "device": "AABBCC"}]}})
+        st, _, _ = py_http("POST", f"http://127.0.0.1:{port}/protect/alarm/{secret}", body)
+        assert st == 204
+        lua.execute("DRIVER.capability_handlers.refresh.refresh(DRIVER_OBJ, PARENT)")
+        assert pushes() == 1 and al.latest["main:cap.motionSensor.motion.active"] is not None
+        lua.execute("DRIVER.capability_handlers.refresh.refresh(DRIVER_OBJ, PARENT)")
+        assert pushes() == 1                                    # same alarm: no second push
+        st, _, _ = py_http("POST", f"http://127.0.0.1:{port}/protect/alarm/wrong", body)
+        assert st == 404
+    finally:
+        p.terminate()
+        p.wait()
