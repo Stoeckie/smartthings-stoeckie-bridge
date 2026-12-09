@@ -26,3 +26,15 @@ def test_slow_drift_is_no_draw_and_ongoing():
     assert sb.hot_water_events(pts([(0, 26.5), (30, 26.8), (60, 27.1), (90, 27.5)])) == []
     d = sb.hot_water_events(pts([(0, 27.8), (1.5, 28.8), (2.5, 30.3), (3, 33.4)]), None, [int(2 * M)])
     assert len(d) == 1 and d[0]["ongoing"] and d[0]["bathroom_voice"] and d[0]["kind"] == "tap"
+
+
+def test_end_estimate_from_the_cooling_line():
+    # 9-12-2026 06:44: plateau 52.0 at 06:50:48, first falling reports 51.4 at 06:53:04 and 50.9 at 06:53:34
+    s = 6 * 3600 + 44 * 60 + 27
+    sec = lambda hh, mm, ss: ((hh * 3600 + mm * 60 + ss) - s) * 1000
+    rows = [(0, 20.7), (sec(6, 44, 36), 21.7), (sec(6, 44, 46), 24.1), (sec(6, 46, 7), 41.5), (sec(6, 48, 27), 50.1),
+            (sec(6, 49, 43), 51.5), (sec(6, 50, 48), 52.0), (sec(6, 53, 4), 51.4), (sec(6, 53, 34), 50.9),
+            (sec(6, 54, 24), 49.9)]
+    d = sb.hot_water_events(rows)
+    assert len(d) == 1 and d[0]["kind"] == "shower"
+    assert d[0]["minutes"] == [6.3, 8.6] and d[0]["minutes_est"] == 8.0   # 06:52:28, 36 s before the first fall

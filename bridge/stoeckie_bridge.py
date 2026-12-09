@@ -85,7 +85,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-08a"
+VERSION = "2026-12-09a"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -6923,22 +6923,27 @@ async def st_tool(name: str, a: dict) -> Any:
             return time.strftime("%Y-%m-%d %H:%M", time.localtime(ms / 1000)) if ms else None
         days: dict[str, dict[str, Any]] = {}
         for d in draws:
-            day = days.setdefault((loc(d["start_ms"]) or "")[:10], {"showers": 0, "shower_minutes": [0.0, 0.0], "taps": 0})
+            day = days.setdefault((loc(d["start_ms"]) or "")[:10],
+                                  {"showers": 0, "shower_minutes": [0.0, 0.0], "shower_minutes_est": 0.0, "taps": 0})
             if d["kind"] == "shower":
                 day["showers"] += 1
+                day["shower_minutes_est"] += d["minutes_est"] if d["minutes_est"] is not None else d["minutes"][0]
                 day["shower_minutes"][0] += d["minutes"][0]
                 day["shower_minutes"][1] += d["minutes"][1] or d["minutes"][0]
             else:
                 day["taps"] += 1
         for day in days.values():
             day["shower_minutes"] = [round(x) for x in day["shower_minutes"]]
+            day["shower_minutes_est"] = round(day["shower_minutes_est"], 1)
         return {"device": _label(probe), "hours": hours, "per_day": days,
                 # context (DS 5-12): the "Light Bathroom" lamps are in the bathroom of the master bedroom (bath and
                 # washbasin), Echo Bathroom is in the shower room
-                "draws": [{"start": loc(d["start_ms"]), "kind": d["kind"], "minutes": d["minutes"], "peak": d["peak"],
+                "draws": [{"start": loc(d["start_ms"]), "kind": d["kind"], "minutes": d["minutes"],
+                           "minutes_est": d["minutes_est"], "peak": d["peak"],
                            "from": d["from"], "ongoing": d["ongoing"],
                            "voice_echo_shower_room": d["bathroom_voice"]} for d in draws],
-                "note": "minutes is a range: from the last flat report to the first falling one"}
+                "note": ("minutes is a range: from the last flat report to the first falling one; minutes_est follows the "
+                         "cooling line back to the last flat value (about half a minute exact)")}
     if name == "history_status":
         if not claude_cfg().get("history"):
             return {"history": "off (claude.history in config.json)"}
@@ -8777,9 +8782,18 @@ def hot_water_events(points: list[tuple[int, float]], light: list[tuple[int, str
             end_hi = pts[j + 1][0] if j + 1 < len(pts) else None
             lo = (end_lo - t0) / 60000
             hi = (end_hi - t0) / 60000 if end_hi else None
+            # best estimate of the end (9-12-2026): the pipe cools at a steady rate in the first minutes after the
+            # water stops, so the cooling line through the first two falling reports, followed back to the last flat
+            # value, gives the moment the cooling began (to about half a minute), clamped to [end_lo, end_hi]
+            est = None
+            if end_hi and j + 2 < len(pts) and pts[j + 2][1] < pts[j + 1][1] and pts[j + 2][0] > pts[j + 1][0]:
+                rate = (pts[j + 1][1] - pts[j + 2][1]) / (pts[j + 2][0] - pts[j + 1][0])
+                back = (pts[j][1] - pts[j + 1][1]) / rate if rate > 0 else 0
+                est = (min(end_hi, max(end_lo, end_hi - back)) - t0) / 60000
             kind = "shower" if peak >= 48 and (hi if hi is not None else lo) >= 4 else "tap"
             out.append({"start_ms": t0, "end_lo_ms": end_lo, "end_hi_ms": end_hi,
-                        "minutes": [round(lo, 1), round(hi, 1) if hi is not None else None], "peak": round(peak, 1),
+                        "minutes": [round(lo, 1), round(hi, 1) if hi is not None else None],
+                        "minutes_est": round(est, 1) if est is not None else None, "peak": round(peak, 1),
                         "from": round(v0, 1), "kind": kind, "ongoing": end_hi is None})
             i = j + 1
         else:
