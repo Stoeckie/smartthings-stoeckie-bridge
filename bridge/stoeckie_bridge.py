@@ -87,7 +87,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-09c"
+VERSION = "2026-12-11a"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -9957,6 +9957,62 @@ async def admin_pve_snapshot(a: dict[str, Any]) -> dict[str, Any]:
     raise ValueError("action: list or create (rollback and delete only by the owner in Proxmox)")
 
 
+# pve_usb: see the USB devices of the Proxmox host and pass one through to a VM (radio sticks for Home Assistant).
+# Proxmox only lets root give a raw host USB device to a VM; other users go through a USB resource mapping
+# (Datacenter, Resource Mappings), so attach makes (or reuses) a mapping per vendor:product and adds usbN=mapping=..
+PVE_USBID_OK = re.compile(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{4}")
+
+
+async def admin_pve_usb(a: dict[str, Any]) -> dict[str, Any]:
+    node = pve_node()
+    act = str(a.get("action") or "list")
+    if act == "list":
+        devs = await pve_call("GET", f"/nodes/{node}/hardware/usb")
+        maps = await pve_call("GET", "/cluster/mapping/usb")
+        out = []
+        for d in devs or []:
+            if str(d.get("class")) == "9":  # hubs
+                continue
+            out.append({"id": f"{d.get('vendid', '')}:{d.get('prodid', '')}", "vendor": d.get("manufacturer"),
+                        "product": d.get("product"), "port": f"{d.get('busnum')}-{d.get('usbpath')}",
+                        "speed": d.get("speed")})
+        return {"node": node, "devices": out,
+                "mappings": [{"id": m.get("id"), "map": m.get("map")} for m in maps or []]}
+    vmid = pve_vmid(a)
+    usbid = str(a.get("usb") or "").lower()
+    if act == "attach":
+        if not PVE_USBID_OK.fullmatch(usbid):
+            raise ValueError("usb: vendor:product as in the list, e.g. 10c4:ea60")
+        maps = await pve_call("GET", "/cluster/mapping/usb") or []
+        mid = None
+        for m in maps:
+            for e in m.get("map") or []:
+                if f"node={node}" in str(e) and f"id={usbid}" in str(e):
+                    mid = m.get("id")
+        if not mid:
+            mid = "usb-" + usbid.replace(":", "-")
+            await pve_call("POST", "/cluster/mapping/usb",
+                           {"id": mid, "map": f"node={node},id={usbid}",
+                            "description": str(a.get("description") or "")[:100]})
+        cfg = await pve_call("GET", f"/nodes/{node}/qemu/{vmid}/config") or {}
+        for k, v in cfg.items():
+            if re.fullmatch(r"usb\d+", k) and f"mapping={mid}" in str(v):
+                return {"vmid": vmid, "usb": usbid, "mapping": mid, "slot": k, "note": "already attached"}
+        slot = next(f"usb{i}" for i in range(0, 14) if f"usb{i}" not in cfg)
+        await pve_call("PUT", f"/nodes/{node}/qemu/{vmid}/config", {slot: f"mapping={mid},usb3=1"})
+        log.info("[admin] pve_usb vm %s attach %s (%s)", vmid, usbid, slot)
+        return {"vmid": vmid, "usb": usbid, "mapping": mid, "slot": slot,
+                "note": "attached; a running VM sees it at once (hotplug) or after a stop/start"}
+    if act == "detach":
+        cfg = await pve_call("GET", f"/nodes/{node}/qemu/{vmid}/config") or {}
+        slots = [k for k, v in cfg.items() if re.fullmatch(r"usb\d+", k) and usbid.replace(":", "-") in str(v)]
+        for k in slots:
+            await pve_call("PUT", f"/nodes/{node}/qemu/{vmid}/config", {"delete": k})
+        log.info("[admin] pve_usb vm %s detach %s %s", vmid, usbid, slots)
+        return {"vmid": vmid, "usb": usbid, "removed": slots}
+    raise ValueError("action: list, attach or detach")
+
+
 # pve_create only adds a new VM (never changes or removes one) from a cloud image in local:import, the way VM 100
 # and 101 were made: cloud-init, user david, vendor snippet that installs Docker and the guest agent.
 PVE_BRIDGES = ("vmbr0", "vmbr20")
@@ -10106,6 +10162,11 @@ ADMIN_TOOLS = [
     {"name": "pve_power", "description": "Admin: start, shutdown, reboot or stop (hard) a Proxmox VM (vmid, action).",
      "inputSchema": {"type": "object", "properties": {"vmid": {"type": "number"}, "action": {"type": "string"}},
                      "required": ["vmid", "action"]}},
+    {"name": "pve_usb", "description": "Admin: USB devices of the Proxmox host (action list, with the USB resource "
+     "mappings), or pass one through to a VM (action attach, vmid, usb = vendor:product from the list, optional "
+     "description) or take it off (action detach). Uses a Proxmox USB resource mapping per device.",
+     "inputSchema": {"type": "object", "properties": {"action": {"type": "string"}, "vmid": {"type": "number"},
+                     "usb": {"type": "string"}, "description": {"type": "string"}}}},
     {"name": "pve_snapshot", "description": "Admin: list the snapshots of a Proxmox VM, or create one before a "
      "change (vmid, action list|create, name, description). Rollback and delete are left to the owner.",
      "inputSchema": {"type": "object", "properties": {"vmid": {"type": "number"}, "action": {"type": "string"},
@@ -10186,6 +10247,8 @@ async def admin_tool(name: str, a: dict) -> Any:
         return await admin_pve_power(a)
     if name == "pve_snapshot":
         return await admin_pve_snapshot(a)
+    if name == "pve_usb":
+        return await admin_pve_usb(a)
     if name == "pve_create":
         return await admin_pve_create(a)
     if name == "alexa_routines":
