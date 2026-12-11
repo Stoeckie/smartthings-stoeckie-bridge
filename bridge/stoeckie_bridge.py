@@ -87,7 +87,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-11b"
+VERSION = "2026-12-11c"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -5280,7 +5280,7 @@ button you want. Person, vehicle and animal per camera are already in the Protec
 <p>Lets Claude set up Home Assistant for you (integrations, Zigbee and Z-Wave). In Home Assistant: your profile,
 tab <b>Security</b>, <b>Long-lived access tokens</b>, <b>Create token</b> (name: Claude). Paste it here.</p>
 <form method="post"><input type="hidden" name="section" value="hass">
-<label>Address</label><input name="url" value="{hass_url}" placeholder="http://192.168.2.13:8123" required>
+<label>Address</label><input name="url" value="{hass_url}" placeholder="http://192.168.2.13" required>
 <label>Long-lived access token</label><input name="token" type="password" autocomplete="off" required>
 <button type="submit">Save</button></form>
 <p class="top"><a href="#top">&#x2039; Back to the overview</a></p></div>
@@ -5849,7 +5849,7 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
                 .replace("{echo_link}", echo_link())
                 .replace("{protect_url}", protect_url(req))
                 .replace("{protect_base}", protect_url(req, "base"))
-                .replace("{hass_url}", html.escape(str((load_config().get("hass") or {}).get("url") or "http://192.168.2.13:8123")))
+                .replace("{hass_url}", html.escape(str((load_config().get("hass") or {}).get("url") or "http://192.168.2.13")))
                 .replace("{protect_secret}", protect_url(req, "secret"))
                 .replace("{protect_button}", "Make a new secret" if (load_config().get("protect") or {}).get("token")
                          else "Turn on and make the address")
@@ -10058,6 +10058,30 @@ async def admin_ha_api(a: dict[str, Any]) -> dict[str, Any]:
         data = text[:5000]
     return {"status": r.status, "data": data}
 
+
+async def admin_ha_ws(a: dict[str, Any]) -> dict[str, Any]:
+    """One Home Assistant websocket command (message = {"type": ..., ...}); for what REST does not offer."""
+    hs = load_config().get("hass") or {}
+    if not (hs.get("url") and hs.get("token")):
+        raise RuntimeError("Home Assistant is not set up (bridge setup page, part Home Assistant)")
+    msg = a.get("message")
+    if not isinstance(msg, dict) or not msg.get("type"):
+        raise ValueError("message: an object with at least type, e.g. {\"type\": \"config_entries/flow/progress\"}")
+    url = hs["url"].replace("http://", "ws://").replace("https://", "wss://") + "/api/websocket"
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=90)) as session:
+        async with session.ws_connect(url) as ws:
+            await ws.receive_json()
+            await ws.send_json({"type": "auth", "access_token": hs["token"]})
+            r = await ws.receive_json()
+            if r.get("type") != "auth_ok":
+                raise PermissionError("Home Assistant refused the token")
+            await ws.send_json(dict(msg, id=1))
+            while True:
+                r = await ws.receive_json()
+                if r.get("id") == 1 and r.get("type") == "result":
+                    log.info("[admin] ha_ws %s -> %s", msg.get("type"), r.get("success"))
+                    return {"success": r.get("success"), "result": r.get("result"), "error": r.get("error")}
+
 # pve_create only adds a new VM (never changes or removes one) from a cloud image in local:import, the way VM 100
 # and 101 were made: cloud-init, user david, vendor snippet that installs Docker and the guest agent.
 PVE_BRIDGES = ("vmbr0", "vmbr20")
@@ -10211,6 +10235,9 @@ ADMIN_TOOLS = [
      "starting with /api/, optional JSON body), e.g. /api/config/config_entries/flow to set up an integration.",
      "inputSchema": {"type": "object", "properties": {"method": {"type": "string"}, "path": {"type": "string"},
                      "body": {}}, "required": ["path"]}},
+    {"name": "ha_ws", "description": "Admin: one Home Assistant websocket command (message = object with type, "
+     "e.g. config_entries/flow/progress, config/device_registry/list, zwave_js/network_status).",
+     "inputSchema": {"type": "object", "properties": {"message": {"type": "object"}}, "required": ["message"]}},
     {"name": "pve_usb", "description": "Admin: USB devices of the Proxmox host (action list, with the USB resource "
      "mappings), or pass one through to a VM (action attach, vmid, usb = vendor:product from the list, optional "
      "description) or take it off (action detach). Uses a Proxmox USB resource mapping per device.",
@@ -10300,6 +10327,8 @@ async def admin_tool(name: str, a: dict) -> Any:
         return await admin_pve_usb(a)
     if name == "ha_api":
         return await admin_ha_api(a)
+    if name == "ha_ws":
+        return await admin_ha_ws(a)
     if name == "pve_create":
         return await admin_pve_create(a)
     if name == "alexa_routines":
