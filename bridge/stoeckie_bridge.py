@@ -87,7 +87,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-11a"
+VERSION = "2026-12-11b"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -5275,6 +5275,15 @@ button you want. Person, vehicle and animal per camera are already in the Protec
 <button type="submit">{protect_button}</button></form>
 <p class="hint">A new secret replaces the old one: change it in every alarm in Protect.</p>
 <p class="top"><a href="#top">&#x2039; Back to the overview</a></p></div>
+<div class="card part" id="hass"><h3>Home Assistant (local, for Claude)</h3>
+{st_hass}
+<p>Lets Claude set up Home Assistant for you (integrations, Zigbee and Z-Wave). In Home Assistant: your profile,
+tab <b>Security</b>, <b>Long-lived access tokens</b>, <b>Create token</b> (name: Claude). Paste it here.</p>
+<form method="post"><input type="hidden" name="section" value="hass">
+<label>Address</label><input name="url" value="{hass_url}" placeholder="http://192.168.2.13:8123" required>
+<label>Long-lived access token</label><input name="token" type="password" autocomplete="off" required>
+<button type="submit">Save</button></form>
+<p class="top"><a href="#top">&#x2039; Back to the overview</a></p></div>
 <h2 class="g">Car</h2>
 <div class="card part" id="skoda"><h3>Škoda</h3>
 {st_skoda}
@@ -5306,7 +5315,7 @@ def setup_anchor(section: str) -> str:
 SETUP_GROUPS = [("Connections", ["hub", "winnet", "claude"]), ("Climate", ["fglair", "tuya", "heatplan", "weatherboost"]),
                 ("Home", ["velux", "rain", "history", "newdevices"]),
                 ("Appliances", ["aeg", "homeconnect", "samsung", "irobot"]), ("Voice", ["echo"]),
-                ("Network", ["unifi", "protect"]), ("Car", ["skoda"])]
+                ("Network", ["unifi", "protect", "hass"]), ("Car", ["skoda"])]
 SETUP_CSS = SETUP_HTML.split("<style>", 1)[1].split("</style>", 1)[0] + (
     ".kv{display:flex;justify-content:space-between;gap:12px;padding:11px 0;border-bottom:1px solid var(--line);font-size:15px}"
     ".kv:last-child{border-bottom:0}.kv span{color:var(--sub)}.card.warn{border:2px solid var(--warn)}"
@@ -5567,6 +5576,11 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
             summary = f"webhook on, {PROTECT['count']} alarm(s) since the bridge started"
             lines = ([f"Last: {PROTECT['last']}"] if PROTECT["last"] else ["No alarm received since the bridge started"])
         out.append(("protect", "UniFi Protect alarms", summary, lines))
+
+        # Home Assistant (for Claude)
+        hs = cfg.get("hass") or {}
+        out.append(("hass", "Home Assistant", "set up" if hs.get("token") else "not set up",
+                    [f"Address: {hs.get('url')}"] if hs.get("url") else []))
 
         # Rain radar
         b = cfg.get("buienradar") or {}
@@ -5835,6 +5849,7 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
                 .replace("{echo_link}", echo_link())
                 .replace("{protect_url}", protect_url(req))
                 .replace("{protect_base}", protect_url(req, "base"))
+                .replace("{hass_url}", html.escape(str((load_config().get("hass") or {}).get("url") or "http://192.168.2.13:8123")))
                 .replace("{protect_secret}", protect_url(req, "secret"))
                 .replace("{protect_button}", "Make a new secret" if (load_config().get("protect") or {}).get("token")
                          else "Turn on and make the address")
@@ -6166,6 +6181,14 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
             save_config(cfg)
             log.info("[setup] UniFi switch %s", "added" if section == "unifi_add" else "removed")
             section = "unifi"
+        elif section == "hass":
+            hs = cfg.setdefault("hass", {})
+            url = str(form.get("url", "")).strip().rstrip("/")
+            tok = str(form.get("token", "")).strip()
+            if re.fullmatch(r"https?://[A-Za-z0-9.\-]+(:\d+)?", url) and tok:
+                hs["url"], hs["token"] = url, tok
+                save_config(cfg)
+                log.info("[setup] Home Assistant token saved")
         elif section == "protect":
             pr = cfg.setdefault("protect", {})
             pr["token"] = secrets.token_urlsafe(24)
@@ -10013,6 +10036,28 @@ async def admin_pve_usb(a: dict[str, Any]) -> dict[str, Any]:
     raise ValueError("action: list, attach or detach")
 
 
+
+# ha_api: Home Assistant REST API with the long-lived token from the setup page (part Home Assistant).
+async def admin_ha_api(a: dict[str, Any]) -> dict[str, Any]:
+    hs = load_config().get("hass") or {}
+    if not (hs.get("url") and hs.get("token")):
+        raise RuntimeError("Home Assistant is not set up (bridge setup page, part Home Assistant)")
+    method = str(a.get("method") or "GET").upper()
+    path = str(a.get("path") or "")
+    if method not in ("GET", "POST", "DELETE") or not path.startswith("/api/"):
+        raise ValueError("method GET, POST or DELETE; path starting with /api/")
+    body = a.get("body")
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
+        async with session.request(method, hs["url"] + path, json=body if body is not None else None,
+                                   headers={"Authorization": "Bearer " + hs["token"]}) as r:
+            text = await r.text()
+    log.info("[admin] ha_api %s %s -> %s", method, path.split("?")[0], r.status)
+    try:
+        data: Any = json.loads(text)
+    except ValueError:
+        data = text[:5000]
+    return {"status": r.status, "data": data}
+
 # pve_create only adds a new VM (never changes or removes one) from a cloud image in local:import, the way VM 100
 # and 101 were made: cloud-init, user david, vendor snippet that installs Docker and the guest agent.
 PVE_BRIDGES = ("vmbr0", "vmbr20")
@@ -10162,6 +10207,10 @@ ADMIN_TOOLS = [
     {"name": "pve_power", "description": "Admin: start, shutdown, reboot or stop (hard) a Proxmox VM (vmid, action).",
      "inputSchema": {"type": "object", "properties": {"vmid": {"type": "number"}, "action": {"type": "string"}},
                      "required": ["vmid", "action"]}},
+    {"name": "ha_api", "description": "Admin: call the local Home Assistant REST API (method GET|POST|DELETE, path "
+     "starting with /api/, optional JSON body), e.g. /api/config/config_entries/flow to set up an integration.",
+     "inputSchema": {"type": "object", "properties": {"method": {"type": "string"}, "path": {"type": "string"},
+                     "body": {}}, "required": ["path"]}},
     {"name": "pve_usb", "description": "Admin: USB devices of the Proxmox host (action list, with the USB resource "
      "mappings), or pass one through to a VM (action attach, vmid, usb = vendor:product from the list, optional "
      "description) or take it off (action detach). Uses a Proxmox USB resource mapping per device.",
@@ -10249,6 +10298,8 @@ async def admin_tool(name: str, a: dict) -> Any:
         return await admin_pve_snapshot(a)
     if name == "pve_usb":
         return await admin_pve_usb(a)
+    if name == "ha_api":
+        return await admin_ha_api(a)
     if name == "pve_create":
         return await admin_pve_create(a)
     if name == "alexa_routines":
