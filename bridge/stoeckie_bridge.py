@@ -89,7 +89,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-13d"
+VERSION = "2026-12-13e"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -1231,6 +1231,28 @@ def protect_fire(body: Any, path_name: str | None = None) -> str:
 
 PVENOTE: dict[str, Any] = {"last": None, "count": 0, "wrong": 0}
 PVENOTE_ID = "proxmox-alerts"
+PVENOTE_FILE = DATA / "proxmox_notifications.json"   # the last 30, full text, shown on the setup page (LAN only)
+
+
+def pve_note_items() -> list[dict[str, Any]]:
+    try:
+        items = json.loads(PVENOTE_FILE.read_text("utf-8"))
+        return items if isinstance(items, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def pve_note_html() -> str:
+    items = pve_note_items()
+    if not items:
+        return "<p>No notification from Proxmox yet.</p>"
+    out = []
+    for it in reversed(items):
+        sev = html.escape(str(it.get("severity") or ""))
+        head = f"{html.escape(str(it.get('time') or ''))} &middot; {sev} &middot; {html.escape(str(it.get('title') or ''))}"
+        out.append(f"<details><summary>{head}</summary><pre style=\"white-space:pre-wrap\">"
+                   f"{html.escape(str(it.get('message') or ''))}</pre></details>")
+    return "".join(out)
 
 
 def pve_note_kind(severity: Any) -> str:
@@ -1263,6 +1285,14 @@ def pve_note_fire(body: Any) -> str:
     kind = pve_note_kind(b.get("severity"))
     stamp = time.strftime("%Y-%m-%d %H:%M:%S")
     last = f"{stamp} {title}"
+    items = pve_note_items()
+    items.append({"time": stamp, "severity": kind, "title": title, "message": str(b.get("message") or "")[:20000]})
+    try:
+        tmp = PVENOTE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(items[-30:], ensure_ascii=False), "utf-8")
+        tmp.replace(PVENOTE_FILE)
+    except OSError as e:
+        log.warning("[proxmox] could not save the notification list: %s", e)
     pve_note_register({"at": int(time.time() * 1000), "kind": kind, "last": last})
     PVENOTE.update(last=f"{last} -> {kind}", count=PVENOTE["count"] + 1)
     log.info("[proxmox] notification '%s' -> %s", title, kind)
@@ -5333,6 +5363,13 @@ tab <b>Security</b>, <b>Long-lived access tokens</b>, <b>Create token</b> (name:
 <label>Long-lived access token</label><input name="token" type="password" autocomplete="off" required>
 <button type="submit">Save</button></form>
 <p class="top"><a href="#top">&#x2039; Back to the overview</a></p></div>
+<div class="card part" id="proxmox"><h3>Proxmox notifications</h3>
+{st_proxmox}
+<p>Proxmox (Datacenter, Notifications, target <b>stoeckie-bridge</b>) sends its notifications here. They show on the
+device <b>Proxmox Alerts</b> in SmartThings (button Error, Warning, Info), and the full text is below. Set up by
+Claude with the admin tool pve_notify.</p>
+{proxmox_list}
+<p class="top"><a href="#top">&#x2039; Back to the overview</a></p></div>
 <h2 class="g">Car</h2>
 <div class="card part" id="skoda"><h3>Škoda</h3>
 {st_skoda}
@@ -5364,7 +5401,7 @@ def setup_anchor(section: str) -> str:
 SETUP_GROUPS = [("Connections", ["hub", "winnet", "claude"]), ("Climate", ["fglair", "tuya", "heatplan", "weatherboost"]),
                 ("Home", ["velux", "rain", "history", "newdevices"]),
                 ("Appliances", ["aeg", "homeconnect", "samsung", "irobot"]), ("Voice", ["echo"]),
-                ("Network", ["unifi", "protect", "hass"]), ("Car", ["skoda"])]
+                ("Network", ["unifi", "protect", "hass", "proxmox"]), ("Car", ["skoda"])]
 SETUP_CSS = SETUP_HTML.split("<style>", 1)[1].split("</style>", 1)[0] + (
     ".kv{display:flex;justify-content:space-between;gap:12px;padding:11px 0;border-bottom:1px solid var(--line);font-size:15px}"
     ".kv:last-child{border-bottom:0}.kv span{color:var(--sub)}.card.warn{border:2px solid var(--warn)}"
@@ -5630,6 +5667,13 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
         hs = cfg.get("hass") or {}
         out.append(("hass", "Home Assistant", "set up" if hs.get("token") else "not set up",
                     [f"Address: {hs.get('url')}"] if hs.get("url") else []))
+
+        # Proxmox notifications
+        items = pve_note_items()
+        out.append(("proxmox", "Proxmox notifications",
+                    (f"{len(items)} saved" if items else "none yet") if (cfg.get("pve_notify") or {}).get("token")
+                    else "not set up",
+                    [f"Last: {items[-1]['time']} {items[-1]['severity']} {items[-1]['title']}"] if items else []))
 
         # Rain radar
         b = cfg.get("buienradar") or {}
@@ -5919,6 +5963,7 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
                 .replace("{protect_base}", protect_url(req, "base"))
                 .replace("{hass_url}", html.escape(str((load_config().get("hass") or {}).get("url") or "http://192.168.2.13")))
                 .replace("{protect_secret}", protect_url(req, "secret"))
+                .replace("{proxmox_list}", pve_note_html())
                 .replace("{protect_button}", "Make a new secret" if (load_config().get("protect") or {}).get("token")
                          else "Turn on and make the address")
                 .replace("{echo_s1}", " done" if ECHO_LOGIN.get("proxy") is not None and not ECHO_LOGIN.get("done") else "")
