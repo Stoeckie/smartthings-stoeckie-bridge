@@ -89,7 +89,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-13c"
+VERSION = "2026-12-13d"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -1237,7 +1237,7 @@ def pve_note_kind(severity: Any) -> str:
     sev = str(severity or "").lower()
     if sev in ("error", "err", "critical", "crit", "alert", "emerg"):
         return "error"
-    if sev in ("warning", "warn"):
+    if sev in ("warning", "warn", "unknown"):     # unknown = a forwarded system mail (e.g. a cron error)
         return "warning"
     return "info"
 

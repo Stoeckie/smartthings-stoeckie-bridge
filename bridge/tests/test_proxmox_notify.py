@@ -3,7 +3,7 @@ import stoeckie_bridge as sb
 
 
 def test_kind():
-    for sev, kind in [("error", "error"), ("warning", "warning"), ("notice", "info"), ("info", "info"), (None, "info")]:
+    for sev, kind in [("error", "error"), ("warning", "warning"), ("notice", "info"), ("unknown", "warning"), ("info", "info"), (None, "info")]:
         assert sb.pve_note_kind(sev) == kind
 
 
