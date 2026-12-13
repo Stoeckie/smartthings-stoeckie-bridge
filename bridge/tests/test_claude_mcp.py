@@ -203,7 +203,7 @@ def test_connector_icon():
     from aiohttp.test_utils import TestClient, TestServer
     r = asyncio.run(sb.claude_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))
     info = r["result"]["serverInfo"]
-    assert info["title"] == "Thuis" and info["icons"][0]["src"].startswith("data:image/png;base64,iVBOR")
+    assert info["title"] == "Stoeckie Bridge" and info["icons"][0]["src"].startswith("data:image/png;base64,iVBOR")
     assert sb.ICON_PNG[:8] == b"\x89PNG\r\n\x1a\n" and sb.ICON_ICO[:4] == b"\x00\x00\x01\x00" and b"<svg" in sb.ICON_SVG
 
     async def main():

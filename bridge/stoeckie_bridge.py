@@ -87,7 +87,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-11c"
+VERSION = "2026-12-13a"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -10348,7 +10348,7 @@ async def claude_rpc(m: dict) -> dict | None:
         return {"jsonrpc": "2.0", "id": mid, "result": {
             "protocolVersion": params.get("protocolVersion") or "2025-06-18",
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "stoeckie-smartthings", "title": "Thuis", "version": VERSION, "icons": [
+            "serverInfo": {"name": "stoeckie-smartthings", "title": "Stoeckie Bridge", "version": VERSION, "icons": [
                 {"src": "data:image/png;base64," + base64.b64encode(ICON_PNG).decode(), "mimeType": "image/png",
                  "sizes": ["192x192"]},
                 {"src": "data:image/svg+xml;base64," + base64.b64encode(ICON_SVG).decode(), "mimeType": "image/svg+xml",
