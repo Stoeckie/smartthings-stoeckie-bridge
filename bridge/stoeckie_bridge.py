@@ -89,7 +89,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-13e"
+VERSION = "2026-12-13f"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -1279,6 +1279,29 @@ def pve_note_restore(cfg: dict[str, Any]) -> None:
         pve_note_register()
 
 
+async def pve_note_phone(kind: str, title: str, message: str) -> None:
+    """Also push it to the phone through the Home Assistant app (cfg pve_notify.ha_notify = notify service, e.g.
+    mobile_app_<phone>; ha_levels = which severities, default error and warning): full text, tap opens the list."""
+    cfg = load_config()
+    pn, hs = cfg.get("pve_notify") or {}, cfg.get("hass") or {}
+    svc = str(pn.get("ha_notify") or "")
+    if not (svc and hs.get("url") and hs.get("token")) or kind not in (pn.get("ha_levels") or ["error", "warning"]):
+        return
+    word = {"error": "fout", "warning": "waarschuwing"}.get(kind, "melding")
+    body = {"title": f"Proxmox {word}: {title}"[:120], "message": (message or title)[:1500],
+            "data": {"clickAction": str(pn.get("link") or "https://192.168.2.12:8443/setup#proxmox"),
+                     "channel": "Proxmox", "importance": "high" if kind == "error" else "default",
+                     "group": "proxmox"}}
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
+            async with session.post(f"{hs['url']}/api/services/notify/{svc}", json=body,
+                                    headers={"Authorization": "Bearer " + hs["token"]}) as r:
+                if r.status >= 300:
+                    log.warning("[proxmox] Home Assistant notify %s: HTTP %s", svc, r.status)
+    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+        log.warning("[proxmox] Home Assistant notify %s: %s", svc, e)
+
+
 def pve_note_fire(body: Any) -> str:
     b = body if isinstance(body, dict) else {}
     title = " ".join(str(b.get("title") or "Proxmox notification").split())[:90]
@@ -1296,6 +1319,10 @@ def pve_note_fire(body: Any) -> str:
     pve_note_register({"at": int(time.time() * 1000), "kind": kind, "last": last})
     PVENOTE.update(last=f"{last} -> {kind}", count=PVENOTE["count"] + 1)
     log.info("[proxmox] notification '%s' -> %s", title, kind)
+    try:
+        asyncio.get_running_loop().create_task(pve_note_phone(kind, title, str(b.get("message") or "")))
+    except RuntimeError:
+        pass                                   # no loop (tests)
     return PVENOTE_ID
 
 
