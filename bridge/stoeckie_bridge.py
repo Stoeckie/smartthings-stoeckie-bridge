@@ -87,7 +87,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-13a"
+VERSION = "2026-12-13b"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -9986,6 +9986,21 @@ async def admin_pve_snapshot(a: dict[str, Any]) -> dict[str, Any]:
 PVE_USBID_OK = re.compile(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{4}")
 
 
+async def admin_pve_tasks(a: dict[str, Any]) -> dict[str, Any]:
+    """Read only: the Proxmox task log of the host (who did what: console, start, backup), newest first."""
+    node = pve_node()
+    q = [f"limit={max(1, min(int(a.get('limit') or 50), 500))}", "source=all"]
+    if a.get("vmid"):
+        q.append(f"vmid={int(a['vmid'])}")
+    if a.get("since"):
+        q.append(f"since={int(a['since'])}")
+    rows = await pve_call("GET", f"/nodes/{node}/tasks?" + "&".join(q))
+    out = []
+    for t in rows or []:
+        out.append({k: t.get(k) for k in ("starttime", "endtime", "type", "id", "user", "status")})
+    return {"node": node, "tasks": out}
+
+
 async def admin_pve_usb(a: dict[str, Any]) -> dict[str, Any]:
     node = pve_node()
     act = str(a.get("action") or "list")
@@ -10238,6 +10253,10 @@ ADMIN_TOOLS = [
     {"name": "ha_ws", "description": "Admin: one Home Assistant websocket command (message = object with type, "
      "e.g. config_entries/flow/progress, config/device_registry/list, zwave_js/network_status).",
      "inputSchema": {"type": "object", "properties": {"message": {"type": "object"}}, "required": ["message"]}},
+    {"name": "pve_tasks", "description": "Admin, read only: the Proxmox task log of the host (type, VM, user, "
+     "start and end time, status), newest first; optional vmid, limit, since (unix time). Shows who opened a console.",
+     "inputSchema": {"type": "object", "properties": {"vmid": {"type": "number"}, "limit": {"type": "number"},
+                     "since": {"type": "number"}}}},
     {"name": "pve_usb", "description": "Admin: USB devices of the Proxmox host (action list, with the USB resource "
      "mappings), or pass one through to a VM (action attach, vmid, usb = vendor:product from the list, optional "
      "description) or take it off (action detach). Uses a Proxmox USB resource mapping per device.",
@@ -10325,6 +10344,8 @@ async def admin_tool(name: str, a: dict) -> Any:
         return await admin_pve_snapshot(a)
     if name == "pve_usb":
         return await admin_pve_usb(a)
+    if name == "pve_tasks":
+        return await admin_pve_tasks(a)
     if name == "ha_api":
         return await admin_ha_api(a)
     if name == "ha_ws":
