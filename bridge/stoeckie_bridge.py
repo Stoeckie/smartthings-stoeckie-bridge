@@ -39,6 +39,7 @@ LAN API (default port 8787, LAN only; after pairing only requests signed with th
       choice (a pick list, e.g. the heat plan): mode <option> | refresh
       net_switch (UniFi firewall policy): on | off | refresh (on = policy in its other state, back after X min)
       protect_alarms (UniFi Protect alarms, from their webhook): refresh (state: at = ms of the last alarm, kind = button, last = text)
+      proxmox_alerts (Proxmox VE notifications, from its webhook): refresh (state: at, kind = error/warning/info, last = text)
       rain:    refresh (VELUX gateway rain sensor)
       dishwasher / oven (Home Connect): on | off | stop | pause | resume (oven) | refresh
       tuya_thermostat / tuya_heater (Tuya, local): on | off | setpoint (C) | mode (off heat auto eco away ...)
@@ -47,6 +48,7 @@ LAN API (default port 8787, LAN only; after pairing only requests signed with th
                humid_hours} (state: raining, rainRate mm/h, minutesUntilRain, minutesOfRain, intensity, summary,
                dewPointNow, dewPointMax and dewPointMaxAt over the next humid_hours hours, humidSummary; windSpeed, windGust (km/h) and windDirection now)
   POST /stbridge/buienradar               body {"enabled": true} (from the bridge device)
+  POST /proxmox/notify (Bearer <secret>)   webhook of a Proxmox VE notification target -> proxmox_alerts
   POST /protect/alarm (Bearer <secret>) or /protect/alarm/<secret>[/<name>]   webhook of a UniFi Protect alarm -> protect_alarms
   GET  /stbridge/irobot/<blid>[?refresh=1] -> {"name", "favorites": [{name, id, command, params}], "updated"}
   POST /stbridge/srp                      body {"nonce", "box"} (signed and encrypted, paired hubs only)
@@ -87,7 +89,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-13b"
+VERSION = "2026-12-13c"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -1218,6 +1220,53 @@ def protect_fire(body: Any, path_name: str | None = None) -> str:
     PROTECT.update(last=f"{last} -> {kind}", count=PROTECT["count"] + 1)
     log.info("[protect] alarm '%s' -> %s%s", name, kind, f" ({what})" if what else "")
     return PROTECT_ID
+
+
+# ---------------------------------------------------------------- Proxmox notifications (webhook -> one device)
+# Proxmox VE (Datacenter, Notifications) can send every notification (backup, disk, updates, cron mail) to a webhook.
+# The bridge shows them on ONE device "Proxmox Alerts" with a button per severity (error, warning, info), so a
+# routine can send a push notification; no mail server and no password. Address: POST
+# http://<bridge>:<port>/proxmox/notify with "Authorization: Bearer <secret>"; the secret is made by the admin tool
+# pve_notify (or the setup page), stored in config.json and in Proxmox as a webhook secret; never logged.
+
+PVENOTE: dict[str, Any] = {"last": None, "count": 0, "wrong": 0}
+PVENOTE_ID = "proxmox-alerts"
+
+
+def pve_note_kind(severity: Any) -> str:
+    sev = str(severity or "").lower()
+    if sev in ("error", "err", "critical", "crit", "alert", "emerg"):
+        return "error"
+    if sev in ("warning", "warn"):
+        return "warning"
+    return "info"
+
+
+async def pve_note_command(cmd: str, value: Any) -> None:
+    """Nothing to command (refresh from SmartThings is fine)."""
+
+
+def pve_note_register(state: dict[str, Any] | None = None) -> str:
+    REG.upsert(PVENOTE_ID, "proxmox_alerts", "Proxmox Alerts", state or {"at": 0, "kind": "", "last": ""}, True,
+               pve_note_command)
+    return PVENOTE_ID
+
+
+def pve_note_restore(cfg: dict[str, Any]) -> None:
+    if (cfg.get("pve_notify") or {}).get("token"):
+        pve_note_register()
+
+
+def pve_note_fire(body: Any) -> str:
+    b = body if isinstance(body, dict) else {}
+    title = " ".join(str(b.get("title") or "Proxmox notification").split())[:90]
+    kind = pve_note_kind(b.get("severity"))
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    last = f"{stamp} {title}"
+    pve_note_register({"at": int(time.time() * 1000), "kind": kind, "last": last})
+    PVENOTE.update(last=f"{last} -> {kind}", count=PVENOTE["count"] + 1)
+    log.info("[proxmox] notification '%s' -> %s", title, kind)
+    return PVENOTE_ID
 
 
 # ---------------------------------------------------------------- iRobot account (favorites for the Roomba driver)
@@ -5791,6 +5840,25 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
         protect_fire(body, req.match_info.get("name"))
         return web.Response(status=204)
 
+    async def proxmox_notify_hook(req):
+        """Webhook of a Proxmox VE notification target: POST JSON {title, message, severity}, Bearer secret."""
+        tok = (load_config().get("pve_notify") or {}).get("token") or ""
+        auth = req.headers.get("Authorization", "")
+        given = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
+        if not tok or not given or not hmac.compare_digest(given.encode(), tok.encode()):
+            PVENOTE["wrong"] += 1
+            if PVENOTE["wrong"] in (1, 10, 100, 1000):
+                log.warning("[proxmox] notification with a wrong or old secret from %s (%d times)", req.remote,
+                            PVENOTE["wrong"])
+            return web.Response(status=404)
+        raw = await req.content.read(65536)
+        try:
+            body = json.loads(raw or b"null")
+        except ValueError:
+            body = {"title": raw[:90].decode("utf-8", "replace")}
+        pve_note_fire(body)
+        return web.Response(status=204)
+
     async def setup_get(req):
         if not local_only(req):
             return web.Response(status=403, text="setup only from this computer (localhost) or an address in STBRIDGE_SETUP_ALLOW")
@@ -6416,6 +6484,7 @@ def make_app(bridge_id: str, on_setup=None, https_port: int | None = None) -> we
     app.router.add_get("/stbridge/irobot/{blid}", irobot)
     app.router.add_post("/stbridge/buienradar", buienradar_set)
     app.router.add_route("*", "/protect/alarm", protect_hook)
+    app.router.add_route("POST", "/proxmox/notify", proxmox_notify_hook)
     app.router.add_route("*", "/protect/alarm/{token}", protect_hook)
     app.router.add_route("*", "/protect/alarm/{token}/{name}", protect_hook)
     return app
@@ -10001,6 +10070,42 @@ async def admin_pve_tasks(a: dict[str, Any]) -> dict[str, Any]:
     return {"node": node, "tasks": out}
 
 
+async def admin_pve_notify(a: dict[str, Any]) -> dict[str, Any]:
+    """Make (or keep) the secret and set up the Proxmox webhook target 'stoeckie-bridge' pointing at this bridge,
+    and route the default matcher to it. The secret goes from config.json straight into Proxmox, never shown."""
+    cfg = load_config()
+    pn = cfg.setdefault("pve_notify", {})
+    if not pn.get("token"):
+        pn["token"] = secrets.token_urlsafe(32)
+        save_config(cfg)
+    url = str(a.get("url") or "").strip()
+    if not url:
+        raise ValueError("url = address of this bridge as Proxmox reaches it, e.g. http://192.168.2.12:8787")
+    url = url.rstrip("/") + "/proxmox/notify"
+    b64 = lambda x: base64.b64encode(x.encode()).decode()
+    body = '{"title": {{ json title }}, "message": {{ json message }}, "severity": {{ json severity }}}'
+    data = [("url", url), ("method", "post"),
+            ("header", f"name=Content-Type,value={b64('application/json')}"),
+            ("header", f"name=Authorization,value={b64('Bearer {{ secrets.token }}')}"),
+            ("body", b64(body)), ("secret", f"name=token,value={b64(pn['token'])}"),
+            ("comment", "Stoeckie Bridge: notifications to SmartThings (device Proxmox Alerts)")]
+    name = "stoeckie-bridge"
+    have = {e.get("name") for e in (await pve_call("GET", "/cluster/notifications/endpoints/webhook") or [])}
+    if name in have:
+        await pve_call("PUT", f"/cluster/notifications/endpoints/webhook/{name}", data)
+    else:
+        await pve_call("POST", "/cluster/notifications/endpoints/webhook", [("name", name)] + data)
+    pve_note_register()
+    out: dict[str, Any] = {"target": name, "url": url, "device": PVENOTE_ID}
+    if a.get("route", True):
+        await pve_call("PUT", "/cluster/notifications/matchers/default-matcher", [("target", name)])
+        out["default_matcher"] = [name]
+    if a.get("test"):
+        await pve_call("POST", f"/cluster/notifications/targets/{name}/test")
+        out["test"] = "sent"
+    return out
+
+
 async def admin_pve_usb(a: dict[str, Any]) -> dict[str, Any]:
     node = pve_node()
     act = str(a.get("action") or "list")
@@ -10257,6 +10362,12 @@ ADMIN_TOOLS = [
      "start and end time, status), newest first; optional vmid, limit, since (unix time). Shows who opened a console.",
      "inputSchema": {"type": "object", "properties": {"vmid": {"type": "number"}, "limit": {"type": "number"},
                      "since": {"type": "number"}}}},
+    {"name": "pve_notify", "description": "Admin: set up Proxmox notifications to this bridge (webhook target "
+     "stoeckie-bridge, secret made here and never shown) -> device Proxmox Alerts with a button per severity; url = "
+     "this bridge as Proxmox reaches it (http://IP:port); route (default true) points the default matcher at it; "
+     "test sends a test notification.",
+     "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "route": {"type": "boolean"},
+                     "test": {"type": "boolean"}}, "required": ["url"]}},
     {"name": "pve_usb", "description": "Admin: USB devices of the Proxmox host (action list, with the USB resource "
      "mappings), or pass one through to a VM (action attach, vmid, usb = vendor:product from the list, optional "
      "description) or take it off (action detach). Uses a Proxmox USB resource mapping per device.",
@@ -10346,6 +10457,8 @@ async def admin_tool(name: str, a: dict) -> Any:
         return await admin_pve_usb(a)
     if name == "pve_tasks":
         return await admin_pve_tasks(a)
+    if name == "pve_notify":
+        return await admin_pve_notify(a)
     if name == "ha_api":
         return await admin_ha_api(a)
     if name == "ha_ws":
@@ -11023,6 +11136,7 @@ async def serve(args) -> None:
         save_config(cfg)
     port = int(cfg.get("port", 8787))
     protect_restore(cfg)
+    pve_note_restore(cfg)
     sources = {"aeg": Electrolux, "fglair": FGLair, "skoda": Skoda, "irobot": IRobotCloud, "velux": VeluxCloud,
                "buienradar": Buienradar, "homeconnect": HomeConnect,
                "samsung": Samsung, "samsungtv": SamsungTV, "tuya": TuyaLocal, "echo": EchoCloud,

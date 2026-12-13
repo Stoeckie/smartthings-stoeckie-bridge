@@ -82,7 +82,7 @@ function NEW_DEVICE(info)
               device_network_id = info.device_network_id, parent_device_id = info.parent_device_id,
               parent_assigned_child_key = info.parent_assigned_child_key, label = info.label,
               events = {}, state = "online",
-              profile = { components = { main = { id = "main" }, outdoor = { id = "outdoor" }, plug = { id = "plug" },
+              profile = { components = { main = { id = "main" }, error = { id = "error" }, warning = { id = "warning" }, info = { id = "info" }, outdoor = { id = "outdoor" }, plug = { id = "plug" },
                                          climate = { id = "climate" }, status = { id = "status" },
                                          rain = { id = "rain" }, graph = { id = "graph" },
                                          dewNow = { id = "dewNow" }, dewMax = { id = "dewMax" },
@@ -1064,6 +1064,43 @@ def test_protect_alarm_flow():
         lua.execute("DRIVER.capability_handlers.refresh.refresh(DRIVER_OBJ, PARENT)")
         assert pushes("main") == 1                              # same alarm: no second push
         st, _, _ = py_http("POST", f"http://127.0.0.1:{port}/protect/alarm", body, json.dumps({"Authorization": "Bearer wrong"}))
+        assert st == 404
+    finally:
+        p.terminate()
+        p.wait()
+
+
+def test_proxmox_alerts_flow():
+    """Proxmox Alerts: a notification pushes main + the button of its severity once (Bearer)."""
+    secret = "p" * 32
+    port, p = start_bridge(extra={"pve_notify": {"token": secret}})
+    try:
+        lua = lua53.LuaRuntime(unpack_returned_tuples=True)
+        lua.execute(f'package.path = "{SRC}/?.lua;{HERE}/?.lua;" .. package.path')
+        lua.globals().py_http = py_http
+        lua.execute(HARNESS)
+        lua.execute(f'dofile("{SRC}/init.lua")')
+        lua.execute("math.randomseed(%d)" % random.randrange(1 << 30))
+        lua.execute(f'''
+          PARENT = NEW_DEVICE({{ id = "p1", label = "Bridge", device_network_id = "stbridge-test1",
+                                preferences = {{ ipAddress = "127.0.0.1", port = "{port}" }} }})
+          DRIVER.lifecycle_handlers.init(DRIVER_OBJ, PARENT)
+          DRIVER.capability_handlers.refresh.refresh(DRIVER_OBJ, PARENT)
+          DRIVER.capability_handlers.refresh.refresh(DRIVER_OBJ, PARENT)
+          for _, d in ipairs(DEVICES) do if d.parent_assigned_child_key == "proxmox-alerts" then PX = d end end
+        ''')
+        px = lua.eval("PX")
+        assert px is not None and px.profile_name == "stoeckie-proxmox-alerts"
+
+        def pushes(comp):
+            return [(px.events[i].comp, px.events[i].path) for i in range(1, len(px.events) + 1)].count(
+                (comp, "cap.button.button.pushed"))
+        body = json.dumps({"title": "vzdump backup status (Stoeck): backup failed", "message": "x", "severity": "error"})
+        st, _, _ = py_http("POST", f"http://127.0.0.1:{port}/proxmox/notify", body, json.dumps({"Authorization": "Bearer " + secret}))
+        assert st == 204
+        lua.execute("DRIVER.capability_handlers.refresh.refresh(DRIVER_OBJ, PARENT)")
+        assert pushes("main") == 1 and pushes("error") == 1 and pushes("info") == 0
+        st, _, _ = py_http("POST", f"http://127.0.0.1:{port}/proxmox/notify", body, json.dumps({"Authorization": "Bearer no"}))
         assert st == 404
     finally:
         p.terminate()

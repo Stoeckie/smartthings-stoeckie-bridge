@@ -92,7 +92,7 @@ local cosock = require "cosock"
 local api = require "bridge_api"
 local sha = require "sha512"
 
-local BUILD = "2026-12-09b"
+local BUILD = "2026-12-13a"
 local FAST_POLL_SECS = 2
 local FAST_POLL_FOR = 40
 local SCAN_CONCURRENCY = 16
@@ -138,10 +138,12 @@ local PROFILE = { dryer = "stoeckie-dryer", window = "stoeckie-window", sensor =
                   washer = "stoeckie-washer-v4", tv = "stoeckie-tv",
                   tuya_thermostat = "stoeckie-tuya-thermostat", tuya_heater = "stoeckie-tuya-heater",
                   echo = "stoeckie-echo", net_switch = "stoeckie-net-switch", choice = "stoeckie-choice",
-                  protect_alarm = "stoeckie-protect-alarm", protect_alarms = "stoeckie-protect-alarms" }
+                  protect_alarm = "stoeckie-protect-alarm", protect_alarms = "stoeckie-protect-alarms",
+                  proxmox_alerts = "stoeckie-proxmox-alerts" }
 local MANUFACTURER = { dryer = "AEG", aircon = "Fujitsu", car = "Skoda", dishwasher = "Home Connect", oven = "Home Connect",
                        washer = "Samsung", tv = "Samsung", tuya_thermostat = "Tuya", tuya_heater = "Tuya", echo = "Amazon",
-                       net_switch = "Ubiquiti", choice = "Stoeckie", protect_alarm = "Ubiquiti", protect_alarms = "Ubiquiti" }
+                       net_switch = "Ubiquiti", choice = "Stoeckie", protect_alarm = "Ubiquiti", protect_alarms = "Ubiquiti",
+                       proxmox_alerts = "Proxmox" }
 
 -- bridge value <-> SmartThings value
 local AC_MODE_TO_ST = { auto = "auto", cool = "cool", dry = "dry", fan = "fanOnly", heat = "heat", minheat = "minHeat" }
@@ -752,9 +754,8 @@ local function emit_protect_alarms(dev, s)
     pcall(function()
       dev:emit_event(capabilities.button.supportedButtonValues({ "pushed" }, { visibility = { displayed = false } }))
       dev:emit_event(capabilities.button.numberOfButtons({ value = 1 }, { visibility = { displayed = false } }))
-      for _, id in ipairs(PROTECT_KINDS) do
-        local c = dev.profile.components[id]
-        if c then
+      for id, c in pairs(dev.profile.components) do
+        if id ~= "main" then
           dev:emit_component_event(c, capabilities.button.supportedButtonValues({ "pushed" }, { visibility = { displayed = false } }))
           dev:emit_component_event(c, capabilities.button.numberOfButtons({ value = 1 }, { visibility = { displayed = false } }))
         end
@@ -1068,7 +1069,7 @@ local EMIT = { dryer = emit_dryer, window = emit_window, sensor = emit_sensor, a
                rainradar = emit_rainradar, dishwasher = emit_dishwasher, oven = emit_oven, washer = emit_washer,
   tv = emit_tv, tuya_thermostat = emit_tuya_thermostat, tuya_heater = emit_tuya_heater, echo = emit_echo,
   net_switch = emit_net_switch, choice = emit_choice, protect_alarm = emit_protect_alarm,
-  protect_alarms = emit_protect_alarms }
+  protect_alarms = emit_protect_alarms, proxmox_alerts = emit_protect_alarms }
 
 -- polling -------------------------------------------------------------------------
 
@@ -1112,6 +1113,7 @@ local function child_profile(key, device)
   if key:match("^unifi%-") or key == "demo-netswitch" then return PROFILE.net_switch end
   if key:match("^choice%-") or key == "demo-choice" then return PROFILE.choice end
   if key == "protect-alarms" then return PROFILE.protect_alarms end
+  if key == "proxmox-alerts" then return PROFILE.proxmox_alerts end
   if key:match("^protect%-alarm%-") then return PROFILE.protect_alarm end
   if key:match("^samsung%-") or key == "demo-washer" then return PROFILE.washer end
   -- -v2: program list, start button, oven temperature and cooking time; -v3: same, a profile switch makes app 1.8.54
