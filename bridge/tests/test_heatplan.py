@@ -169,3 +169,16 @@ END:VCALENDAR
         ("Fire", ts(1, 13), ts(2, 0))]                # all day on 1-12: the times of the plan (joined with that evening)
     w = sb.heatplan_cal_windows(h, {"Fire": ["openhaard"]}, ics, dt.date(2026, 12, 3), 2)
     assert [(x["starts"], x["ends"]) for x in w] == [(ts(2, 17), ts(2, 23)), (ts(4, 17), ts(4, 23)), (ts(5, 17), ts(5, 23))]   # no Thursday
+
+
+def test_calendar_next_only_today():
+    """Fire for a later day is not picked yet: on a day without an appointment the choice shows the first option."""
+    import datetime as dt
+    ts = lambda d, hh: dt.datetime(2026, 12, d, hh).timestamp()
+    w = [{"opt": "Fire", "starts": ts(2, 13), "ends": ts(2, 23)}, {"opt": "Fire", "starts": ts(4, 13), "ends": ts(4, 23)}]
+    opts = {"Fire": 19.0}
+    assert sb.heatplan_cal_next(w, opts, ts(2, 9)) is w[0]          # today, before the window: picked ahead
+    assert sb.heatplan_cal_next(w, opts, ts(2, 23) + 60) is None    # after the window, tomorrow (Thursday) has none
+    assert sb.heatplan_cal_next(w, opts, ts(3, 12)) is None         # Thursday: nothing, Friday not yet
+    assert sb.heatplan_cal_next(w, opts, ts(4, 0) + 60) is w[1]     # Friday after midnight: picked
+    assert sb.heatplan_cal_next(w, {"Away": 18}, ts(4, 14)) is None

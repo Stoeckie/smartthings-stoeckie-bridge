@@ -89,7 +89,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-13g"
+VERSION = "2026-12-16a"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -8790,6 +8790,14 @@ def heatplan_card(status: str = "") -> str:
             '<p class="top"><a href="#top">&#x2039; Back to the overview</a></p></div>\n')
 
 
+def heatplan_cal_next(windows: list[dict[str, Any]], options: dict[str, Any], now: float) -> dict[str, Any] | None:
+    """The calendar window that counts now: running, or starting before the end of today (local time).
+    A window of a later day is left for that day, so the choice in the app shows "today" and goes back to the
+    first option at midnight when today has no appointment (DS 16-12)."""
+    midnight = dt.datetime.combine(dt.datetime.fromtimestamp(now).date() + dt.timedelta(days=1), dt.time()).timestamp()
+    return next((w for w in windows if w["ends"] > now and w["starts"] < midnight and w["opt"] in options), None)
+
+
 async def heatplan_run(pick: str | None = None) -> None:
     """Apply the plan now; pick = a new choice from the app (the first option or an unknown one clears it)."""
     h = heatplan_cfg()
@@ -8810,7 +8818,7 @@ async def heatplan_run(pick: str | None = None) -> None:
                 s["pick"] = None
         elif now >= float(s.get("hand") or 0):
             await heatplan_cal_refresh(h)
-            cal = next((w for w in HEATPLAN_CAL["windows"] if w["ends"] > now and w["opt"] in h["options"]), None)
+            cal = heatplan_cal_next(HEATPLAN_CAL["windows"], h["options"], now)
             if cal and (s.get("pick"), s.get("starts"), s.get("ends")) != (cal["opt"], cal["starts"], cal["ends"]):
                 s.update(pick=cal["opt"], starts=cal["starts"], ends=cal["ends"], by="calendar")
                 log.info("[heatplan] %s picked by the calendar, from %s until %s", cal["opt"],
