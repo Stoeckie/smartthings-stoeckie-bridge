@@ -431,3 +431,7 @@ def test_device_delete_and_driver_remove(monkeypatch):
     with pytest.raises(ValueError):
         asyncio.run(sb.admin_driver_remove({"hub": "Hub TV", "driver": "Sonos"}))
     assert {"device_delete", "driver_remove"} <= sb.ADMIN_NAMES
+
+
+def test_st_export_listed():
+    assert "st_export" in sb.ADMIN_NAMES

@@ -67,6 +67,7 @@ import argparse
 import asyncio
 import base64
 import datetime as dt
+import gzip
 import hashlib
 import hmac
 import html
@@ -89,7 +90,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-16a"
+VERSION = "2026-12-16b"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -8310,6 +8311,52 @@ async def admin_st_get(a: dict[str, Any]) -> Any:
     return json.loads(txt) if len(txt) < 60000 else {"truncated": txt[:60000]}
 
 
+async def admin_st_export(a: dict[str, Any]) -> Any:
+    """Read only: write every SmartThings routine (app and API), scene, room, mode and device (with its status) to
+    data/st_export.json.gz, for rebuilding them elsewhere (Home Assistant). Nothing is changed in SmartThings."""
+    st = ST_CLOUD
+    c = await st.load()
+    lid = c["loc"]["locationId"]
+    base = "https://client.smartthings.com/rules"
+    out: dict[str, Any] = {"exported": time.time(), "locationId": lid, "errors": []}
+    items = ((await st.call("GET", f"{base}?locationId={lid}&max=500")) or {}).get("items") or []
+    out["app_rules"] = []
+    for x in items:
+        try:
+            out["app_rules"].append(await st.call("GET", f"{base}/{x['id']}?locationId={lid}"))
+        except Exception as e:
+            out["errors"].append({"app_rule": x.get("id"), "error": str(e)[:200]})
+    out["api_rules"] = await st.all(f"/rules?locationId={lid}")
+    out["scenes"] = await st.all(f"/scenes?locationId={lid}")
+    out["scene_details"] = {}
+    for sc in out["scenes"]:
+        sid = sc.get("sceneId") or sc.get("id")
+        for url in (f"https://client.smartthings.com/scenes/{sid}?locationId={lid}", f"/scenes/{sid}?locationId={lid}"):
+            try:
+                out["scene_details"][sid] = await st.call("GET", url)
+                break
+            except Exception as e:
+                out["errors"].append({"scene": sid, "url": url.split("?")[0], "error": str(e)[:120]})
+    out["rooms"] = await st.all(f"/locations/{lid}/rooms")
+    try:
+        out["modes"] = await st.call("GET", f"/locations/{lid}/modes")
+    except Exception as e:
+        out["errors"].append({"modes": str(e)[:200]})
+    out["devices"] = await st.all(f"/devices?locationId={lid}")
+    out["status"] = {}
+    for d in out["devices"]:
+        try:
+            out["status"][d["deviceId"]] = await st.call("GET", f"/devices/{d['deviceId']}/status")
+        except Exception as e:
+            out["errors"].append({"status": d.get("deviceId"), "error": str(e)[:120]})
+    raw = admin_mask(json.dumps(out, ensure_ascii=False)).encode()
+    path = DATA / "st_export.json.gz"
+    await asyncio.to_thread(path.write_bytes, gzip.compress(raw))
+    return {"file": str(path), "bytes": path.stat().st_size, "app_rules": len(out["app_rules"]),
+            "api_rules": len(out["api_rules"]), "scenes": len(out["scenes"]), "devices": len(out["devices"]),
+            "errors": out["errors"][:20]}
+
+
 
 # ---------------------------------------------------------------- heat plan (config "heat_plan")
 # A pick list in the SmartThings app for one thermostat, e.g. no choice / away / home / fire tonight. An option can
@@ -10403,6 +10450,9 @@ ADMIN_TOOLS = [
      "inputSchema": {"type": "object", "properties": {"repo": {"type": "string"}, "ref": {"type": "string"},
                      "name": {"type": "string"}, "path": {"type": "string"}, "namespace": {"type": "string"}},
                      "required": ["repo", "ref", "name"]}},
+    {"name": "st_export", "description": "Admin, read only: write every SmartThings routine (app and API), scene, "
+     "room, mode and device with its status to data/st_export.json.gz (for rebuilding them in Home Assistant).",
+     "inputSchema": {"type": "object", "properties": {}}},
     {"name": "st_get", "description": "Admin, read only: GET a SmartThings API path that explains how the app shows "
      "a device: /devices/<id>, /devices/<id>/status, /devices/<id>/health, /devices/<id>/presentation, "
      "/presentation?presentationId=..&manufacturerName=.., /presentation/deviceconfig?.., "
@@ -10519,6 +10569,8 @@ async def admin_tool(name: str, a: dict) -> Any:
         return await admin_capability(a)
     if name == "st_get":
         return await admin_st_get(a)
+    if name == "st_export":
+        return await admin_st_export(a)
     if name == "device_rename":
         return await admin_device_rename(a)
     if name == "device_delete":
