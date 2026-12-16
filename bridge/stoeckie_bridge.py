@@ -90,7 +90,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-16b"
+VERSION = "2026-12-16c"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -8331,12 +8331,17 @@ async def admin_st_export(a: dict[str, Any]) -> Any:
     out["scene_details"] = {}
     for sc in out["scenes"]:
         sid = sc.get("sceneId") or sc.get("id")
-        for url in (f"https://client.smartthings.com/scenes/{sid}?locationId={lid}", f"/scenes/{sid}?locationId={lid}"):
+        bid = sc.get("behaviorId") or sid
+        got = {}
+        for key, url in (("scene", f"https://client.smartthings.com/scenes/{sid}?locationId={lid}"),
+                         ("behavior", f"https://client.smartthings.com/behaviors/{bid}?locationId={lid}"),
+                         ("rule", f"https://client.smartthings.com/rules/{bid}?locationId={lid}"),
+                         ("api_scene", f"/scenes/{sid}?locationId={lid}")):
             try:
-                out["scene_details"][sid] = await st.call("GET", url)
-                break
+                got[key] = await st.call("GET", url)
             except Exception as e:
-                out["errors"].append({"scene": sid, "url": url.split("?")[0], "error": str(e)[:120]})
+                out["errors"].append({"scene": sid, "url": key, "error": str(e)[:120]})
+        out["scene_details"][sid] = got
     out["rooms"] = await st.all(f"/locations/{lid}/rooms")
     try:
         out["modes"] = await st.call("GET", f"/locations/{lid}/modes")
