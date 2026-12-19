@@ -90,7 +90,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-16c"
+VERSION = "2026-12-19a"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -9766,10 +9766,10 @@ def _routine_summary(r: dict[str, Any]) -> dict[str, Any]:
 
 async def admin_alexa_routines(a: dict[str, Any]) -> Any:
     if a.get("path"):
-        # read only: any GET under /api/behaviors/ (to see the formats Amazon uses)
+        # read only: any GET under /api/behaviors/ (to see the formats Amazon uses) or /api/phoenix/group (groups)
         path = str(a["path"])
-        if not re.fullmatch(r"/api/behaviors/[A-Za-z0-9_./?=&:%-]{1,300}", path) or ".." in path:
-            raise ValueError("path: a GET path under /api/behaviors/")
+        if not re.fullmatch(r"/api/(behaviors/|phoenix/group)[A-Za-z0-9_./?=&:%-]{0,300}", path) or ".." in path:
+            raise ValueError("path: a GET path under /api/behaviors/ or /api/phoenix/group")
         status, js = await _alexa_call("GET", path)
         txt = json.dumps(js, ensure_ascii=False)
         return {"status": status, "answer": js if len(txt) < 60000 else txt[:60000]}
@@ -9787,7 +9787,8 @@ async def admin_alexa_routines(a: dict[str, Any]) -> Any:
             if text and text not in name.lower():
                 continue
             serials = [x.get("dmsDeviceSerialNumber") for x in la.get("alexaDeviceIdentifierList") or [] if isinstance(x, dict)]
-            out.append({"name": name, "endpointId": it.get("id"), "types": la.get("applianceTypes"),
+            out.append({"name": name, "endpointId": it.get("id"), "applianceId": la.get("applianceId"),
+                        "types": la.get("applianceTypes"),
                         "maker": la.get("manufacturerName"), "echo": bool(serials)})
         return {"count": len(out), "endpoints": out[:300]}
     status, js = await _alexa_call("GET", "/api/behaviors/v2/automations?limit=2000")
@@ -10516,7 +10517,7 @@ ADMIN_TOOLS = [
      "API, as the Alexa app uses it). Without id: name, id, on/off, triggers and number of actions of each "
      "(text = only routines with it in the name). With id: the full routine JSON (to copy or change with "
      "alexa_routine_put). With endpoints (text, may be empty): Alexa's devices with their endpoint id. With path: "
-     "a read only GET of that path under /api/behaviors/.",
+     "a read only GET of that path under /api/behaviors/ or /api/phoenix/group (the Alexa groups).",
      "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "text": {"type": "string"},
                                                      "endpoints": {"type": "string"}, "path": {"type": "string"}}}},
     {"name": "alexa_routine_put", "description": "Admin: create an Alexa routine (rule = routine JSON in the format "
