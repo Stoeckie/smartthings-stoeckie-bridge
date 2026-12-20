@@ -90,7 +90,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-20e"
+VERSION = "2026-12-21a"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -1220,7 +1220,27 @@ def protect_fire(body: Any, path_name: str | None = None) -> str:
     protect_register({"at": int(time.time() * 1000), "kind": kind, "last": last})
     PROTECT.update(last=f"{last} -> {kind}", count=PROTECT["count"] + 1)
     log.info("[protect] alarm '%s' -> %s%s", name, kind, f" ({what})" if what else "")
+    try:
+        asyncio.get_running_loop().create_task(protect_to_ha(kind, name))
+    except RuntimeError:
+        pass
     return PROTECT_ID
+
+
+async def protect_to_ha(kind: str, name: str) -> None:
+    """Pass the alarm on to Home Assistant as event protect_alarm {kind, name} (the HA notifications listen to it), so
+    the alarms in UniFi need no new webhook address. Needs cfg hass.url and hass.token; never logs the token."""
+    hs = load_config().get("hass") or {}
+    if not (hs.get("url") and hs.get("token")):
+        return
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+            async with session.post(f"{hs['url']}/api/events/protect_alarm", json={"kind": kind, "name": name},
+                                    headers={"Authorization": "Bearer " + hs["token"]}) as r:
+                if r.status >= 300:
+                    log.warning("[protect] Home Assistant event: HTTP %s", r.status)
+    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+        log.warning("[protect] Home Assistant event: %s", e)
 
 
 # ---------------------------------------------------------------- Proxmox notifications (webhook -> one device)
