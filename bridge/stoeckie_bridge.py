@@ -90,7 +90,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-20a"
+VERSION = "2026-12-20b"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -7284,6 +7284,45 @@ async def st_tool(name: str, a: dict) -> Any:
         await st.call("DELETE", f"{base}/{a['id']}?locationId={lid}")
         log.info("[claude] routine deleted %s", rule["name"])
         return {"deleted": rule["name"], "id": a["id"]}
+    if name == "set_routines_status":
+        # turn many app routines on or off at once, without changing them (move to Home Assistant, 20-12)
+        c = await st.load()
+        lid = c["loc"]["locationId"]
+        base = "https://client.smartthings.com/rules"
+        status = a.get("status")
+        if status not in ("Enabled", "Disabled"):
+            raise ValueError("status must be Enabled or Disabled")
+        ids = a.get("ids") or []
+        if not isinstance(ids, list) or not ids or len(ids) > 200:
+            raise ValueError("ids must be a list of 1..200 routine ids")
+
+        def strip_ids(x):
+            if isinstance(x, dict):
+                return {k: strip_ids(v) for k, v in x.items() if k != "id"}
+            if isinstance(x, list):
+                return [strip_ids(v) for v in x]
+            return x
+
+        out = []
+        for rid in ids:
+            try:
+                rule = await st.call("GET", f"{base}/{rid}?locationId={lid}")
+                if not rule or not rule.get("actions"):
+                    out.append({"id": rid, "error": "not found"})
+                    continue
+                if rule.get("status") == status:
+                    out.append({"id": rid, "name": rule.get("name"), "status": status, "changed": False})
+                    continue
+                body = {"name": rule["name"], "actions": strip_ids(rule["actions"]), "status": status}
+                for k in ("timeZoneId", "sequence", "meta"):
+                    if k in rule:
+                        body[k] = rule[k]
+                r = await st.call("PUT", f"{base}/{rid}?locationId={lid}", body)
+                out.append({"id": rid, "name": (r or {}).get("name"), "status": (r or {}).get("status"), "changed": True})
+            except Exception as e:  # noqa: BLE001 - report per routine, go on with the rest
+                out.append({"id": rid, "error": str(e)[:200]})
+        log.info("[claude] %d routines set to %s", sum(1 for x in out if x.get("changed")), status)
+        return out
     if name in ("list_app_routines", "get_routine", "update_routine", "create_routine"):
         # the routines made in the SmartThings app live on client.smartthings.com (the public /rules only shows
         # rules made through the API by the same client)
@@ -7439,6 +7478,11 @@ CLAUDE_TOOLS = [
     {"name": "get_routine", "description": "Full definition (Rules API JSON: name, actions with if, conditions, "
      "commands) of one routine by id.", "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}},
                                                          "required": ["id"]}, "annotations": {"readOnlyHint": True}},
+    {"name": "set_routines_status", "description": "Admin: turn SmartThings app routines on or off (status Enabled "
+     "or Disabled) without changing them. ids = list of routine ids. Only for routines the owner asked about.",
+     "inputSchema": {"type": "object", "properties": {"ids": {"type": "array", "items": {"type": "string"}},
+                                                      "status": {"type": "string", "enum": ["Enabled", "Disabled"]}},
+                     "required": ["ids", "status"]}},
     {"name": "update_routine", "description": "Replace a routine by id with a new definition (object with name and "
      "actions in the Rules API format, as returned by get_routine). Always read it with get_routine first and keep "
      "everything that should not change (also meta: a hidden rule has meta.hidden = true). Optional rule.status "
