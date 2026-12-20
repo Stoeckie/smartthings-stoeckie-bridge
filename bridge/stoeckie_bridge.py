@@ -90,7 +90,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-20b"
+VERSION = "2026-12-20c"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -9852,6 +9852,43 @@ async def admin_alexa_routines(a: dict[str, Any]) -> Any:
                                            if not text or text in str(r.get("name") or "").lower()]}
 
 
+async def admin_alexa_devices_remove(a: dict[str, Any]) -> Any:
+    """Remove smart home devices of one maker (skill) from Alexa, e.g. after that skill was disabled."""
+    from urllib.parse import quote
+    maker = str(a.get("maker") or "").strip()
+    if not maker:
+        raise ValueError("maker: the exact manufacturer name of the devices to remove (as alexa_routines endpoints shows)")
+    names = {str(n).strip().lower() for n in (a.get("names") or []) if str(n).strip()}
+    apply = a.get("apply") is True
+    e = _echo_live()
+    status, js, body = await e._alexa_json("post", "/nexus/v1/graphql", {"query": ECHO_GQL_ENDPOINTS.replace(
+        "applianceId", "applianceId friendlyName")})
+    items = ((((js or {}).get("data") or {}).get("endpoints") or {}).get("items") or []) if isinstance(js, dict) else []
+    hits = []
+    for it in items:
+        la = it.get("legacyAppliance") or {}
+        if str(la.get("manufacturerName") or "") != maker or not la.get("applianceId"):
+            continue
+        if la.get("alexaDeviceIdentifierList"):  # never an Echo itself
+            continue
+        name = str(la.get("friendlyName") or "")
+        if names and name.lower() not in names:
+            continue
+        hits.append((name, str(la["applianceId"])))
+    if not apply:
+        return {"maker": maker, "would_remove": len(hits), "names": sorted({n for n, _ in hits})[:300],
+                "note": "dry run; pass apply=true to remove"}
+    done, failed = 0, []
+    for name, aid in hits[:400]:
+        st, ans = await _alexa_call("DELETE", "/api/phoenix/appliance/" + quote(aid, safe=""))
+        if st < 300:
+            done += 1
+        else:
+            failed.append(f"{name}: HTTP {st} {str(ans)[:80]}")
+    log.info("[admin] Alexa devices of %r removed: %d, failed %d", maker[:40], done, len(failed))
+    return {"maker": maker, "removed": done, "failed": failed[:30]}
+
+
 async def admin_alexa_routine_put(a: dict[str, Any]) -> Any:
     rule = a.get("rule")
     if not isinstance(rule, dict) or not rule.get("triggers") or not (rule.get("sequence") or rule.get("sequenceJson")):
@@ -10572,6 +10609,12 @@ ADMIN_TOOLS = [
      "alexa_routines returns, without automationId) or replace one (with automationId). Only for routines the owner "
      "asked for in the chat. Returns Amazon's answer.",
      "inputSchema": {"type": "object", "properties": {"rule": {"type": "object"}}, "required": ["rule"]}},
+    {"name": "alexa_devices_remove", "description": "Admin: remove smart home devices from Alexa that come from one "
+     "maker or skill (maker = exact manufacturer name, as alexa_routines endpoints shows; names = optional list of "
+     "device names to limit it). Echo devices are never removed. Dry run unless apply = true. Only when the owner "
+     "asked for it in the chat.",
+     "inputSchema": {"type": "object", "properties": {"maker": {"type": "string"}, "names": {"type": "array",
+                     "items": {"type": "string"}}, "apply": {"type": "boolean"}}, "required": ["maker"]}},
     {"name": "device_preferences", "description": "Admin: the settings of a device (device = name or id), or change "
      "some with values = {name: value}. Not for codes, keys or passwords.",
      "inputSchema": {"type": "object", "properties": {"device": {"type": "string"}, "values": {"type": "object"}},
@@ -10655,6 +10698,8 @@ async def admin_tool(name: str, a: dict) -> Any:
         return await admin_alexa_routines(a)
     if name == "alexa_routine_put":
         return await admin_alexa_routine_put(a)
+    if name == "alexa_devices_remove":
+        return await admin_alexa_devices_remove(a)
     if name == "virtual_switch_create":
         return await admin_virtual_switch(a)
     if name == "device_preferences":
