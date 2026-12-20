@@ -90,7 +90,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-20d"
+VERSION = "2026-12-20e"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -7899,7 +7899,7 @@ def admin_bridge_log(a: dict[str, Any]) -> dict[str, Any]:
 
 STAGED = DATA / "update-staged"
 STAGE_HOURS = 24
-PKG_MIN_AGE_DAYS = 7  # packages must be at least a week old (time for a bad release to be noticed and pulled)
+PKG_MIN_AGE_DAYS = 0  # owner 20-12-2026: always the newest version (security fixes first); a package must exist on PyPI
 
 
 def _req_pins(raw: bytes) -> dict[str, str]:
@@ -8014,7 +8014,7 @@ async def _pkg_changes(req_old: bytes, req_new: bytes) -> list[dict[str, Any]]:
                             "age_days": None if age is None else round(age, 1)})
     young = [c for c in changes if c["to"] and (c["age_days"] is None or c["age_days"] < PKG_MIN_AGE_DAYS)]
     if young:
-        raise RuntimeError("packages younger than 7 days (or not found on PyPI): " + ", ".join(
+        raise RuntimeError("packages not found on PyPI: " + ", ".join(
             f"{c['package']} {c['to']}" for c in young))
     if b"--hash=sha256:" not in req_new:
         raise RuntimeError("the new requirements.txt has no hashes")
@@ -10546,7 +10546,7 @@ ADMIN_TOOLS = [
          "lines": {"type": "number"}, "match": {"type": "string"}}}},
     {"name": "bridge_update", "description": "Admin: update this bridge to bridge/stoeckie_bridge.py of a commit of "
      "smartthings-stoeckie-bridge (ref = commit id). Checked first; restarts the bridge; the old version comes back "
-     "if the new one does not start. When the commit needs other Python packages (all at least 7 days old) the "
+     "if the new one does not start. When the commit needs other Python packages (they must exist on PyPI) the "
      "update waits for the owner's approval on the setup page (needs_approval).", "inputSchema": {"type": "object", "properties": {"ref": {"type": "string"}},
                                                        "required": ["ref"]}},
     {"name": "capability_put", "description": "Admin: create or update a custom capability of this home's own "

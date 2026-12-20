@@ -135,8 +135,8 @@ def test_update_with_other_packages_waits_for_approval(tmp_path, monkeypatch):
     html = sb.claude_setup_html({"claude": {}})
     assert "waiting for your approval" in html and "aiohttp: 3.9.0" in html and "newpkg: new" in html
     assert not (tmp_path / "stoeckie_bridge.next.py").exists()
-    ages["newpkg"] = 2.0  # too young: refused
-    with pytest.raises(RuntimeError, match="younger than 7 days"):
+    ages["newpkg"] = None  # not on PyPI: refused (age itself no longer matters, owner 20-12-2026)
+    with pytest.raises(RuntimeError, match="not found on PyPI"):
         asyncio.run(sb.admin_bridge_update({"ref": "abcdef1"}))
 
 
