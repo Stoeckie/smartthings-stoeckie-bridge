@@ -90,7 +90,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-19a"
+VERSION = "2026-12-20a"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -7308,6 +7308,9 @@ async def st_tool(name: str, a: dict) -> Any:
         for k in ("timeZoneId", "sequence", "meta"):
             if k in rule:
                 body[k] = rule[k]
+        # status Enabled/Disabled: turn an app routine off without deleting it (move to Home Assistant, 20-12)
+        if rule.get("status") in ("Enabled", "Disabled"):
+            body["status"] = rule["status"]
         if name == "update_routine":
             r = await st.call("PUT", f"{base}/{a['id']}?locationId={lid}", body)
         else:
@@ -7438,7 +7441,8 @@ CLAUDE_TOOLS = [
                                                          "required": ["id"]}, "annotations": {"readOnlyHint": True}},
     {"name": "update_routine", "description": "Replace a routine by id with a new definition (object with name and "
      "actions in the Rules API format, as returned by get_routine). Always read it with get_routine first and keep "
-     "everything that should not change (also meta: a hidden rule has meta.hidden = true).",
+     "everything that should not change (also meta: a hidden rule has meta.hidden = true). Optional rule.status "
+     "Enabled or Disabled turns an app routine on or off without deleting it.",
      "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "rule": {"type": "object"}},
                      "required": ["id", "rule"]}},
     {"name": "create_routine", "description": "Create a new routine (object with name and actions in the Rules API "
