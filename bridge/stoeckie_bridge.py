@@ -90,7 +90,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-20c"
+VERSION = "2026-12-20d"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -9889,6 +9889,21 @@ async def admin_alexa_devices_remove(a: dict[str, Any]) -> Any:
     return {"maker": maker, "removed": done, "failed": failed[:30]}
 
 
+async def admin_alexa_group_put(a: dict[str, Any]) -> Any:
+    """Change the members of an existing Alexa group (group = the JSON from /api/phoenix/group, with applianceIds)."""
+    from urllib.parse import quote
+    grp = a.get("group")
+    if not isinstance(grp, dict) or not str(grp.get("groupId") or "").startswith("amzn1.HomeAutomation.ApplianceGroup."):
+        raise ValueError("group: an Alexa group JSON (as alexa_routines path /api/phoenix/group returns) with its groupId")
+    if not isinstance(grp.get("applianceIds"), list):
+        raise ValueError("group.applianceIds: the list of appliance ids")
+    status, js = await _alexa_call("PUT", "/api/phoenix/group/" + quote(str(grp["groupId"]), safe=""), grp)
+    log.info("[admin] Alexa group %r changed: HTTP %s", str(grp.get("name"))[:40], status)
+    if status >= 300:
+        raise RuntimeError(f"Alexa: HTTP {status} {str(js)[:300]}")
+    return {"status": status, "answer": js if not isinstance(js, str) else js[:300]}
+
+
 async def admin_alexa_routine_put(a: dict[str, Any]) -> Any:
     rule = a.get("rule")
     if not isinstance(rule, dict) or not rule.get("triggers") or not (rule.get("sequence") or rule.get("sequenceJson")):
@@ -10615,6 +10630,10 @@ ADMIN_TOOLS = [
      "asked for it in the chat.",
      "inputSchema": {"type": "object", "properties": {"maker": {"type": "string"}, "names": {"type": "array",
                      "items": {"type": "string"}}, "apply": {"type": "boolean"}}, "required": ["maker"]}},
+    {"name": "alexa_group_put", "description": "Admin: change the members of an existing Alexa group (group = the "
+     "group JSON as alexa_routines path /api/phoenix/group returns it, with groupId and the new applianceIds). Only "
+     "for groups the owner asked to change in the chat.",
+     "inputSchema": {"type": "object", "properties": {"group": {"type": "object"}}, "required": ["group"]}},
     {"name": "device_preferences", "description": "Admin: the settings of a device (device = name or id), or change "
      "some with values = {name: value}. Not for codes, keys or passwords.",
      "inputSchema": {"type": "object", "properties": {"device": {"type": "string"}, "values": {"type": "object"}},
@@ -10700,6 +10719,8 @@ async def admin_tool(name: str, a: dict) -> Any:
         return await admin_alexa_routine_put(a)
     if name == "alexa_devices_remove":
         return await admin_alexa_devices_remove(a)
+    if name == "alexa_group_put":
+        return await admin_alexa_group_put(a)
     if name == "virtual_switch_create":
         return await admin_virtual_switch(a)
     if name == "device_preferences":
