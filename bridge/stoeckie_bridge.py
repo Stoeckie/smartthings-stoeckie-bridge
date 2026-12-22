@@ -90,7 +90,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-22b"
+VERSION = "2026-12-22c"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -1241,6 +1241,71 @@ async def protect_to_ha(kind: str, name: str) -> None:
                     log.warning("[protect] Home Assistant event: HTTP %s", r.status)
     except (aiohttp.ClientError, asyncio.TimeoutError) as e:
         log.warning("[protect] Home Assistant event: %s", e)
+
+
+# ---------------------------------------------------------------- SmartThings cloud devices -> Home Assistant
+# A few devices exist only in the SmartThings cloud (the light and sound sensor inside a Samsung TV: the TV gives them
+# out locally only with a key that cannot be read). cfg hass.mirror = {deviceId: name} passes their values on to Home
+# Assistant as event st_mirror {name, attribute, value, unit, at}; trigger based template sensors there keep them.
+
+MIRROR_EVERY = 60
+MIRROR_ATTRS = ("illuminance", "brightnessIntensity", "soundDetected")
+
+
+def mirror_new(name: str, status: dict[str, Any], events: list[dict[str, Any]], seen: dict[str, Any]) -> list[dict[str, Any]]:
+    """The changes since the last time, oldest first. status = GET /devices/{id}/status, events = the history items of
+    the device; seen (changed in place) keeps the last value and time of each attribute."""
+    out: list[dict[str, Any]] = []
+    start = not seen
+    for e in sorted(events or [], key=lambda x: x.get("epoch") or 0):
+        at, ms = str(e.get("attribute") or ""), int(e.get("epoch") or 0)
+        if at not in MIRROR_ATTRS or ms <= seen.get("ms:" + at, 0):
+            continue
+        seen["ms:" + at] = ms
+        if start:   # after a restart: only remember where the history was
+            continue
+        seen[at] = e.get("value")
+        out.append({"name": name, "attribute": at, "value": e.get("value"), "unit": e.get("unit") or None, "at": ms})
+    main = ((status or {}).get("components") or {}).get("main") or {}
+    for cap in main.values():
+        for at, v in (cap or {}).items():
+            if at in MIRROR_ATTRS and isinstance(v, dict) and v.get("value") is not None and seen.get(at) != v["value"]:
+                seen[at] = v["value"]
+                out.append({"name": name, "attribute": at, "value": v["value"], "unit": v.get("unit") or None,
+                            "at": _iso_ms(v.get("timestamp"))})
+    return out
+
+
+async def mirror_loop() -> None:
+    seen: dict[str, dict[str, Any]] = {}
+    warned = ""
+    await asyncio.sleep(45)
+    while True:
+        hs = load_config().get("hass") or {}
+        mirror = hs.get("mirror") or {}
+        if mirror and hs.get("url") and hs.get("token") and STCloud.configured():
+            try:
+                loc = (await ST_CLOUD.load())["loc"]["locationId"]
+                for did, name in mirror.items():
+                    st = await ST_CLOUD.call("GET", f"/devices/{did}/status") or {}
+                    hist = await ST_CLOUD.call("GET", f"/history/devices?locationId={loc}&deviceId={did}&limit=20") or {}
+                    state = dict(seen.get(did) or {})
+                    new = mirror_new(str(name), st, hist.get("items") or [], state)
+                    if new:
+                        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+                            for ev in new:
+                                async with session.post(f"{hs['url']}/api/events/st_mirror", json=ev,
+                                                        headers={"Authorization": "Bearer " + hs["token"]}) as r:
+                                    if r.status >= 300:
+                                        raise RuntimeError(f"Home Assistant event: HTTP {r.status}")
+                    seen[did] = state  # only after Home Assistant took them, otherwise they go again next time
+                warned = ""
+            except Exception as ex:  # noqa: BLE001
+                msg = safe_err(ex)
+                if msg != warned:
+                    warned = msg
+                    log.info("[mirror] %s", msg)
+        await asyncio.sleep(MIRROR_EVERY)
 
 
 # ---------------------------------------------------------------- Proxmox notifications (webhook -> one device)
@@ -11266,6 +11331,7 @@ async def claude_start() -> None:
             await asyncio.sleep(12 * 3600)
 
     for name, coro in (("st login", keep_st_login()), ("new devices", new_devices_loop()), ("history", history_loop()),
+                       ("mirror to Home Assistant", mirror_loop()),
                        ("heat plan", heatplan_loop()), ("weather boost", wb_loop())):
         task = asyncio.create_task(coro, name=name)
         BACKGROUND.append(task)                               # the event loop itself only keeps a weak reference
