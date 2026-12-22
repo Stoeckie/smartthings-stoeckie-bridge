@@ -90,7 +90,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-22e"
+VERSION = "2026-12-22f"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -1276,12 +1276,69 @@ def control_command(control: dict[str, str], data: Any) -> tuple[str, dict[str, 
     return None
 
 
+# cfg hass.local = {bridge device id: name}: devices this bridge drives on the LAN itself (Tuya heaters: they accept one
+# local connection, so Home Assistant can not talk to them next to the bridge). The same st_command event with
+# command on | off | setpoint (temperature); the state goes to Home Assistant as event st_local {name, online, ...}
+# at each change and again when the connection with Home Assistant was made anew.
+LOCAL_KEYS = ("power", "temperature", "setpoint", "floorTemperature", "operatingState")
+LOCAL_SEEN: dict[str, Any] = {}
+
+
+def local_command(local: dict[str, str], data: Any) -> tuple[str, str, Any] | None:
+    """The bridge device id, command and value for an st_command event, or None when it is not allowed."""
+    if not isinstance(data, dict):
+        return None
+    did = next((d for d, n in (local or {}).items() if n and n == data.get("name")), None)
+    cmd = data.get("command")
+    if did and cmd in ("on", "off"):
+        return did, cmd, None
+    if did and cmd == "setpoint":
+        try:
+            return did, cmd, float(data.get("temperature"))
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def local_event(name: str, dev: dict[str, Any] | None) -> dict[str, Any]:
+    st = (dev or {}).get("state") or {}
+    return {"name": name, "online": bool((dev or {}).get("online")), **{k: st.get(k) for k in LOCAL_KEYS}}
+
+
+async def local_loop() -> None:
+    await asyncio.sleep(25)
+    warned = ""
+    while True:
+        hs = load_config().get("hass") or {}
+        if not (hs.get("local") and hs.get("url") and hs.get("token")):
+            await asyncio.sleep(60)
+            continue
+        try:
+            for did, name in hs["local"].items():
+                ev = local_event(str(name), REG.devices.get(did))
+                if LOCAL_SEEN.get(did) == ev:
+                    continue
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+                    async with session.post(f"{hs['url']}/api/events/st_local", json=ev,
+                                            headers={"Authorization": "Bearer " + hs["token"]}) as r:
+                        if r.status >= 300:
+                            raise RuntimeError(f"Home Assistant event: HTTP {r.status}")
+                LOCAL_SEEN[did] = ev
+            warned = ""
+        except Exception as ex:  # noqa: BLE001
+            msg = safe_err(ex)
+            if msg != warned:
+                warned = msg
+                log.info("[local] %s", msg)
+        await asyncio.sleep(2)
+
+
 async def control_loop() -> None:
     warned = ""
     await asyncio.sleep(20)
     while True:
         hs = load_config().get("hass") or {}
-        if not (hs.get("control") and hs.get("url") and hs.get("token") and STCloud.configured()):
+        if not ((hs.get("control") or hs.get("local")) and hs.get("url") and hs.get("token")):
             await asyncio.sleep(60)
             continue
         try:
@@ -1293,7 +1350,9 @@ async def control_loop() -> None:
                     if (await ws.receive_json(timeout=15)).get("type") != "auth_ok":
                         raise RuntimeError("Home Assistant did not accept the token")
                     await ws.send_json({"id": 1, "type": "subscribe_events", "event_type": "st_command"})
-                    log.info("[control] listening to Home Assistant, %d device(s)", len(hs["control"]))
+                    log.info("[control] listening to Home Assistant, %d device(s)",
+                             len(hs.get("control") or {}) + len(hs.get("local") or {}))
+                    LOCAL_SEEN.clear()   # Home Assistant may have restarted: send the states again
                     warned = ""
                     async for m in ws:
                         if m.type != aiohttp.WSMsgType.TEXT:
@@ -1301,7 +1360,18 @@ async def control_loop() -> None:
                         ev = json.loads(m.data)
                         if ev.get("type") != "event":
                             continue
-                        hit = control_command(hs["control"], (ev.get("event") or {}).get("data"))
+                        data = (ev.get("event") or {}).get("data")
+                        own = local_command(hs.get("local") or {}, data)
+                        if own:
+                            handler = REG.handlers.get(own[0])
+                            try:
+                                if handler is None:
+                                    raise RuntimeError("device not known to the bridge")
+                                await handler(own[1], own[2])
+                            except Exception as ex:  # noqa: BLE001
+                                log.warning("[local] %s: %s", data.get("name"), safe_err(ex))
+                            continue
+                        hit = control_command(hs.get("control") or {}, data)
                         if not hit:
                             log.info("[control] event not allowed")
                             continue
@@ -11438,6 +11508,7 @@ async def claude_start() -> None:
 
     for name, coro in (("st login", keep_st_login()), ("new devices", new_devices_loop()), ("history", history_loop()),
                        ("mirror to Home Assistant", mirror_loop()), ("control from Home Assistant", control_loop()),
+                       ("local devices to Home Assistant", local_loop()),
                        ("heat plan", heatplan_loop()), ("weather boost", wb_loop())):
         task = asyncio.create_task(coro, name=name)
         BACKGROUND.append(task)                               # the event loop itself only keeps a weak reference

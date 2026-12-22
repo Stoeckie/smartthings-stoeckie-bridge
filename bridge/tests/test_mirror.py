@@ -36,3 +36,15 @@ def test_control_state():
     r = sb.mirror_new("office_a", st("on", "switch"), [], seen, sb.CONTROL_ATTRS)
     assert [(x["attribute"], x["value"]) for x in r] == [("switch", "on")]
     assert sb.mirror_new("tv", st("on", "switch"), [], {}) == []
+
+
+def test_local():
+    c = {"tuya-1": "panel"}
+    assert sb.local_command(c, {"name": "panel", "command": "on"}) == ("tuya-1", "on", None)
+    assert sb.local_command(c, {"name": "panel", "command": "setpoint", "temperature": "21.5"}) == ("tuya-1", "setpoint", 21.5)
+    for bad in (None, {"name": "x", "command": "on"}, {"command": "on"}, {"name": "panel", "command": "mode"},
+                {"name": "panel", "command": "setpoint"}, {"name": "panel", "command": "setpoint", "temperature": "a"}):
+        assert sb.local_command(c, bad) is None
+    ev = sb.local_event("panel", {"online": True, "state": {"power": "on", "temperature": 20.0, "setpoint": 25.0, "x": 1}})
+    assert ev["online"] and ev["power"] == "on" and ev["setpoint"] == 25.0 and "x" not in ev
+    assert sb.local_event("panel", None)["online"] is False
