@@ -90,7 +90,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-22f"
+VERSION = "2026-12-22g"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -5043,6 +5043,7 @@ class TuyaLocal:
         self.scan_lock = asyncio.Lock()
         self.last_scan = -1e9
         self.alias: dict[str, str] = {}
+        self.last_set: dict[str, float] = {}
 
     def dev_id(self, tuya_id: str) -> str:
         """SmartThings key of a device. "st_key" (manual "devices" list in config) keeps the SmartThings device,
@@ -5202,6 +5203,9 @@ class TuyaLocal:
             if not values:  # already so (e.g. heat on a device that is on and has no modes)
                 return
             async with self.locks[tid]:
+                # a panel ignores a command that comes within a second of the one before (seen 22-12-2026)
+                await asyncio.sleep(max(0.0, self.last_set.get(tid, -1e9) + 1.5 - time.monotonic()))
+                self.last_set[tid] = time.monotonic()
                 try:
                     resp = await self._call(self._set, d, values)
                 except BaseException:
