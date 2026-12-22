@@ -90,7 +90,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-22g"
+VERSION = "2026-12-22h"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -5044,6 +5044,7 @@ class TuyaLocal:
         self.last_scan = -1e9
         self.alias: dict[str, str] = {}
         self.last_set: dict[str, float] = {}
+        self.fast: dict[str, int] = {}
 
     def dev_id(self, tuya_id: str) -> str:
         """SmartThings key of a device. "st_key" (manual "devices" list in config) keeps the SmartThings device,
@@ -5216,6 +5217,7 @@ class TuyaLocal:
                     resp = {"dps": values}
                 self._update(d, resp)
             log.info("[tuya] %s %s %s", d.get("name") or mask(tid), cmd, "" if value is None else value)
+            self.fast[tid] = 3   # the first answers can still hold the old values: read a few times
             self.wake[tid].set()
         return handler
 
@@ -5269,6 +5271,9 @@ class TuyaLocal:
         await asyncio.sleep(random.uniform(0, 5))  # not all devices at the same moment
         while True:
             wait = await self.poll_once(d)
+            if self.fast.get(tid, 0) > 0:
+                self.fast[tid] -= 1
+                wait = min(wait, 3)
             try:
                 await asyncio.wait_for(wake.wait(), wait)
                 await asyncio.sleep(1)
