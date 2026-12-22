@@ -90,7 +90,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-22a"
+VERSION = "2026-12-22b"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -9839,10 +9839,11 @@ def _routine_summary(r: dict[str, Any]) -> dict[str, Any]:
 
 async def admin_alexa_routines(a: dict[str, Any]) -> Any:
     if a.get("path"):
-        # read only: any GET under /api/behaviors/ (to see the formats Amazon uses) or /api/phoenix/group (groups)
+        # read only: any GET under /api/behaviors/ (to see the formats Amazon uses), /api/phoenix/group (groups) or
+        # /api/notifications (alarms, timers and reminders of the Echos)
         path = str(a["path"])
-        if not re.fullmatch(r"/api/(behaviors/|phoenix/group)[A-Za-z0-9_./?=&:%-]{0,300}", path) or ".." in path:
-            raise ValueError("path: a GET path under /api/behaviors/ or /api/phoenix/group")
+        if not re.fullmatch(r"/api/(behaviors/|phoenix/group|notifications)[A-Za-z0-9_./?=&:%-]{0,300}", path) or ".." in path:
+            raise ValueError("path: a GET path under /api/behaviors/, /api/phoenix/group or /api/notifications")
         status, js = await _alexa_call("GET", path)
         txt = json.dumps(js, ensure_ascii=False)
         return {"status": status, "answer": js if len(txt) < 60000 else txt[:60000]}
@@ -10642,7 +10643,8 @@ ADMIN_TOOLS = [
      "API, as the Alexa app uses it). Without id: name, id, on/off, triggers and number of actions of each "
      "(text = only routines with it in the name). With id: the full routine JSON (to copy or change with "
      "alexa_routine_put). With endpoints (text, may be empty): Alexa's devices with their endpoint id. With path: "
-     "a read only GET of that path under /api/behaviors/ or /api/phoenix/group (the Alexa groups).",
+     "a read only GET of that path under /api/behaviors/, /api/phoenix/group (the Alexa groups) or /api/notifications "
+     "(alarms, timers, reminders).",
      "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "text": {"type": "string"},
                                                      "endpoints": {"type": "string"}, "path": {"type": "string"}}}},
     {"name": "alexa_routine_put", "description": "Admin: create an Alexa routine (rule = routine JSON in the format "
