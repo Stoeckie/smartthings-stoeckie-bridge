@@ -90,7 +90,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-22h"
+VERSION = "2026-12-22i"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -10038,6 +10038,10 @@ async def _alexa_call(method: str, path: str, body: Any = None, app: bool = Fals
     hdr.update({"Accept": "application/json", "Content-Type": "application/json; charset=utf-8"})
     if app:
         hdr["User-Agent"] = EchoCloud.ALEXA_APP_UA
+    elif method == "GET" and path.startswith("/api/notifications"):
+        # with the user agent of the app Amazon always answers "400 Rate exceeded" here (alexa-remote, openhab #21515)
+        from alexapy.const import API_USER_AGENT
+        hdr["User-Agent"] = API_USER_AGENT
     async with lg.session.request(method, "https://alexa." + lg.url + path, json=body, headers=hdr, ssl=lg._ssl,
                                   timeout=aiohttp.ClientTimeout(total=30)) as r:
         txt = await r.text()
@@ -10136,6 +10140,71 @@ async def admin_alexa_devices_remove(a: dict[str, Any]) -> Any:
             failed.append(f"{name}: HTTP {st} {str(ans)[:80]}")
     log.info("[admin] Alexa devices of %r removed: %d, failed %d", maker[:40], done, len(failed))
     return {"maker": maker, "removed": done, "failed": failed[:30]}
+
+
+def alarm_when(time_txt: Any, date_txt: Any, now: Any) -> str:
+    """The first ring as YYYY-MM-DDTHH:MM:SS in local time; without a date the next time this hour comes."""
+    import datetime as dt
+    m = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", str(time_txt or "").strip())
+    if not m:
+        raise ValueError("time: HH:MM (24 hours)")
+    if date_txt:
+        day = dt.date.fromisoformat(str(date_txt))
+    else:
+        day = now.date()
+        if (int(m[1]), int(m[2])) <= (now.hour, now.minute):
+            day += dt.timedelta(days=1)
+    when = dt.datetime(day.year, day.month, day.day, int(m[1]), int(m[2]))
+    if when <= now.replace(tzinfo=None):
+        raise ValueError("this moment is already past")
+    return when.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+async def admin_alexa_alarm(a: dict[str, Any]) -> Any:
+    """Alarms of the Echos through Amazon's own API: silent, no Echo says anything."""
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+    from alexapy import AlexaAPI
+    e = _echo_live()
+    names = {str(sr): str(d.get("accountName") or sr) for sr, d in e.devs.items()}
+    echo = str(a.get("echo") or "").strip().lower()
+    action = str(a.get("action") or "list")
+
+    async def read() -> list[dict[str, Any]]:
+        status, js = await _alexa_call("GET", "/api/notifications")
+        if status != 200 or not isinstance(js, dict):
+            raise RuntimeError(f"Alexa: HTTP {status} {str(js)[:200]}")
+        return [n for n in js.get("notifications") or [] if "Alarm" in str(n.get("type"))]
+
+    def show(n: dict[str, Any]) -> dict[str, Any]:
+        return {"echo": names.get(str(n.get("deviceSerialNumber")), "?"), "date": n.get("originalDate"),
+                "time": str(n.get("originalTime") or "")[:5], "status": n.get("status"),
+                "repeat": n.get("recurringPattern"), "id": n.get("notificationIndex")}
+
+    def pick(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [n for n in items if not echo or names.get(str(n.get("deviceSerialNumber")), "").lower() == echo]
+
+    if action == "list":
+        return {"alarms": [show(n) for n in pick(await read())]}
+    if action == "create":
+        hit = [sr for sr, n in names.items() if n.lower() == echo]
+        if len(hit) != 1:
+            raise ValueError("echo: the exact name of one Echo: " + ", ".join(sorted(names.values())))
+        when = alarm_when(a.get("time"), a.get("date"), dt.datetime.now(ZoneInfo("Europe/Amsterdam")))
+        ok = await AlexaAPI.create_alarm(e.login, hit[0], str(e.devs[hit[0]].get("deviceType")), when)
+        log.info("[admin] Alexa alarm %s on %s: %s", when, names[hit[0]], "ok" if ok else "refused")
+        await asyncio.sleep(2)
+        return {"created": bool(ok), "when": when, "alarms": [show(n) for n in pick(await read())]}
+    if action in ("off", "delete"):
+        hits = [n for n in pick(await read()) if n.get("notificationIndex") == a.get("id")]
+        if len(hits) != 1:
+            raise ValueError("id: the id of one alarm, as list shows it")
+        ok = await (AlexaAPI.disable_alarm(e.login, str(a["id"])) if action == "off"
+                    else AlexaAPI.delete_notification(e.login, hits[0]))
+        log.info("[admin] Alexa alarm %s: %s", action, "ok" if ok else "refused")
+        await asyncio.sleep(2)
+        return {action: bool(ok), "alarms": [show(n) for n in pick(await read())]}
+    raise ValueError("action: list, create, off or delete")
 
 
 async def admin_alexa_group_delete(a: dict[str, Any]) -> Any:
@@ -10901,6 +10970,12 @@ ADMIN_TOOLS = [
      "asked for it in the chat.",
      "inputSchema": {"type": "object", "properties": {"maker": {"type": "string"}, "names": {"type": "array",
                      "items": {"type": "string"}}, "apply": {"type": "boolean"}}, "required": ["maker"]}},
+    {"name": "alexa_alarm", "description": "Admin: alarms of the Echos through Amazon's API, silent (no Echo speaks). "
+     "action = list (default), create (echo, time HH:MM, optional date YYYY-MM-DD), off or delete (id from list). echo = "
+     "the exact name of the Echo. Only on the Echo the owner named in the chat.",
+     "inputSchema": {"type": "object", "properties": {"action": {"type": "string"}, "echo": {"type": "string"},
+                                                      "time": {"type": "string"}, "date": {"type": "string"},
+                                                      "id": {"type": "string"}}}},
     {"name": "alexa_group_delete", "description": "Admin: delete an Alexa group that has no members (groupId as in "
      "alexa_routines path /api/phoenix/group). A group with members is refused; devices are never removed. Only for "
      "groups the owner asked to remove in the chat.",
@@ -10994,6 +11069,8 @@ async def admin_tool(name: str, a: dict) -> Any:
         return await admin_alexa_routine_put(a)
     if name == "alexa_devices_remove":
         return await admin_alexa_devices_remove(a)
+    if name == "alexa_alarm":
+        return await admin_alexa_alarm(a)
     if name == "alexa_group_delete":
         return await admin_alexa_group_delete(a)
     if name == "alexa_group_put":
