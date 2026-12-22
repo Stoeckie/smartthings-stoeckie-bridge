@@ -87,14 +87,18 @@ def test_tool_is_listed():
 
 def test_delete_routine_needs_the_matching_id_and_name():
     import asyncio
-    calls = []
+    calls, urls = [], []
 
     class FakeST:
         async def load(self):
             return {"loc": {"locationId": "L"}}
 
+        async def all(self, url):
+            return [{"id": "api1", "name": "API rule"}]
+
         async def call(self, method, url, body=None):
             calls.append(method)
+            urls.append(url)
             return {"id": "r1", "name": "zz Test"} if method == "GET" else None
 
     old, sb.ST_CLOUD = sb.ST_CLOUD, FakeST()
@@ -108,5 +112,16 @@ def test_delete_routine_needs_the_matching_id_and_name():
         assert calls == ["GET"]
         r = asyncio.run(fn("delete_routine", {"id": "r1", "name": "zz Test"}))
         assert r["deleted"] == "zz Test" and calls[-1] == "DELETE"
+        assert urls[-1].startswith("https://client.smartthings.com/rules/r1")
+        # a rule made through the public API is deleted there, and only with its exact name
+        n = len(calls)
+        try:
+            asyncio.run(fn("delete_routine", {"id": "api1", "name": "other"}))
+            assert False
+        except ValueError:
+            pass
+        assert len(calls) == n
+        r = asyncio.run(fn("delete_routine", {"id": "api1", "name": "API rule"}))
+        assert r["deleted"] == "API rule" and calls[n:] == ["DELETE"] and urls[-1].startswith("/rules/api1")
     finally:
         sb.ST_CLOUD = old

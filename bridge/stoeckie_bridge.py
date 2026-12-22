@@ -90,7 +90,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-21a"
+VERSION = "2026-12-22a"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -7298,7 +7298,12 @@ async def st_tool(name: str, a: dict) -> Any:
         c = await st.load()
         lid = c["loc"]["locationId"]
         base = "https://client.smartthings.com/rules"
-        rule = await st.call("GET", f"{base}/{a['id']}?locationId={lid}")
+        # rules made through the public API (list_routines) are not on the app's address: that answers 403 for them
+        rule = next((x for x in await st.all(f"/rules?locationId={lid}") if x.get("id") == a["id"]), None)
+        if rule:
+            base = "/rules"
+        else:
+            rule = await st.call("GET", f"{base}/{a['id']}?locationId={lid}")
         if not rule or rule.get("name") != a.get("name"):
             raise ValueError("id and name do not match one routine; nothing deleted")
         await st.call("DELETE", f"{base}/{a['id']}?locationId={lid}")
