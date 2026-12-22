@@ -90,7 +90,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-22d"
+VERSION = "2026-12-22e"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -10059,6 +10059,27 @@ async def admin_alexa_devices_remove(a: dict[str, Any]) -> Any:
     return {"maker": maker, "removed": done, "failed": failed[:30]}
 
 
+async def admin_alexa_group_delete(a: dict[str, Any]) -> Any:
+    """Delete an Alexa group that has no members (its devices are never touched)."""
+    from urllib.parse import quote
+    gid = str(a.get("groupId") or "")
+    if not gid.startswith("amzn1.HomeAutomation.ApplianceGroup."):
+        raise ValueError("groupId: the id of an Alexa group (alexa_routines path /api/phoenix/group)")
+    status, js = await _alexa_call("GET", "/api/phoenix/group")
+    if status >= 300 or not isinstance(js, dict):
+        raise RuntimeError(f"Alexa: HTTP {status}")
+    grp = next((g for g in js.get("applianceGroups") or [] if g.get("groupId") == gid), None)
+    if grp is None:
+        raise ValueError("no Alexa group with this groupId")
+    if grp.get("applianceIds"):
+        raise ValueError(f"group {grp.get('name')!r} still has {len(grp['applianceIds'])} member(s); empty it first")
+    status, js = await _alexa_call("DELETE", "/api/phoenix/group/" + quote(gid, safe=""))
+    log.info("[admin] Alexa group %r deleted: HTTP %s", str(grp.get("name"))[:40], status)
+    if status >= 300:
+        raise RuntimeError(f"Alexa: HTTP {status} {str(js)[:300]}")
+    return {"status": status, "deleted": grp.get("name")}
+
+
 async def admin_alexa_group_put(a: dict[str, Any]) -> Any:
     """Change the members of an existing Alexa group (group = the JSON from /api/phoenix/group, with applianceIds)."""
     from urllib.parse import quote
@@ -10801,6 +10822,10 @@ ADMIN_TOOLS = [
      "asked for it in the chat.",
      "inputSchema": {"type": "object", "properties": {"maker": {"type": "string"}, "names": {"type": "array",
                      "items": {"type": "string"}}, "apply": {"type": "boolean"}}, "required": ["maker"]}},
+    {"name": "alexa_group_delete", "description": "Admin: delete an Alexa group that has no members (groupId as in "
+     "alexa_routines path /api/phoenix/group). A group with members is refused; devices are never removed. Only for "
+     "groups the owner asked to remove in the chat.",
+     "inputSchema": {"type": "object", "properties": {"groupId": {"type": "string"}}, "required": ["groupId"]}},
     {"name": "alexa_group_put", "description": "Admin: change the members of an existing Alexa group (group = the "
      "group JSON as alexa_routines path /api/phoenix/group returns it, with groupId and the new applianceIds). Only "
      "for groups the owner asked to change in the chat.",
@@ -10890,6 +10915,8 @@ async def admin_tool(name: str, a: dict) -> Any:
         return await admin_alexa_routine_put(a)
     if name == "alexa_devices_remove":
         return await admin_alexa_devices_remove(a)
+    if name == "alexa_group_delete":
+        return await admin_alexa_group_delete(a)
     if name == "alexa_group_put":
         return await admin_alexa_group_put(a)
     if name == "virtual_switch_create":
