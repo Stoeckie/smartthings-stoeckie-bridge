@@ -90,7 +90,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-22c"
+VERSION = "2026-12-22d"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -1250,16 +1250,85 @@ async def protect_to_ha(kind: str, name: str) -> None:
 
 MIRROR_EVERY = 60
 MIRROR_ATTRS = ("illuminance", "brightnessIntensity", "soundDetected")
+# cfg hass.control = {deviceId: name}: devices that stay on a SmartThings hub for now but can be used from Home
+# Assistant (and so by voice). Home Assistant fires the event st_command {name, command: on | off | setLevel, level};
+# their switch and level come back as st_mirror events. Only the devices listed there, only these commands.
+CONTROL_ATTRS = ("switch", "level")
+CONTROL_WAKE: asyncio.Event | None = None
 
 
-def mirror_new(name: str, status: dict[str, Any], events: list[dict[str, Any]], seen: dict[str, Any]) -> list[dict[str, Any]]:
+def control_command(control: dict[str, str], data: Any) -> tuple[str, dict[str, Any]] | None:
+    """The SmartThings device id and command for an st_command event, or None when it is not allowed."""
+    if not isinstance(data, dict):
+        return None
+    did = next((d for d, n in (control or {}).items() if n and n == data.get("name")), None)
+    cmd = data.get("command")
+    if not did:
+        return None
+    if cmd in ("on", "off"):
+        return did, {"component": "main", "capability": "switch", "command": cmd}
+    if cmd == "setLevel":
+        try:
+            level = max(1, min(100, int(float(data.get("level")))))
+        except (TypeError, ValueError):
+            return None
+        return did, {"component": "main", "capability": "switchLevel", "command": "setLevel", "arguments": [level]}
+    return None
+
+
+async def control_loop() -> None:
+    warned = ""
+    await asyncio.sleep(20)
+    while True:
+        hs = load_config().get("hass") or {}
+        if not (hs.get("control") and hs.get("url") and hs.get("token") and STCloud.configured()):
+            await asyncio.sleep(60)
+            continue
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.ws_connect(hs["url"].rstrip("/").replace("http", "ws", 1) + "/api/websocket",
+                                              heartbeat=30) as ws:
+                    await ws.receive_json(timeout=15)
+                    await ws.send_json({"type": "auth", "access_token": hs["token"]})
+                    if (await ws.receive_json(timeout=15)).get("type") != "auth_ok":
+                        raise RuntimeError("Home Assistant did not accept the token")
+                    await ws.send_json({"id": 1, "type": "subscribe_events", "event_type": "st_command"})
+                    log.info("[control] listening to Home Assistant, %d device(s)", len(hs["control"]))
+                    warned = ""
+                    async for m in ws:
+                        if m.type != aiohttp.WSMsgType.TEXT:
+                            continue
+                        ev = json.loads(m.data)
+                        if ev.get("type") != "event":
+                            continue
+                        hit = control_command(hs["control"], (ev.get("event") or {}).get("data"))
+                        if not hit:
+                            log.info("[control] event not allowed")
+                            continue
+                        try:
+                            await ST_CLOUD.call("POST", f"/devices/{hit[0]}/commands", {"commands": [hit[1]]})
+                        except Exception as ex:  # noqa: BLE001
+                            log.warning("[control] %s", safe_err(ex))
+                        if CONTROL_WAKE is not None:
+                            CONTROL_WAKE.set()
+        except Exception as ex:  # noqa: BLE001
+            msg = safe_err(ex)
+            if msg != warned:
+                warned = msg
+                log.info("[control] %s", msg)
+        await asyncio.sleep(10)
+
+
+
+def mirror_new(name: str, status: dict[str, Any], events: list[dict[str, Any]], seen: dict[str, Any],
+               attrs: tuple[str, ...] = MIRROR_ATTRS) -> list[dict[str, Any]]:
     """The changes since the last time, oldest first. status = GET /devices/{id}/status, events = the history items of
     the device; seen (changed in place) keeps the last value and time of each attribute."""
     out: list[dict[str, Any]] = []
     start = not seen
     for e in sorted(events or [], key=lambda x: x.get("epoch") or 0):
         at, ms = str(e.get("attribute") or ""), int(e.get("epoch") or 0)
-        if at not in MIRROR_ATTRS or ms <= seen.get("ms:" + at, 0):
+        if at not in attrs or ms <= seen.get("ms:" + at, 0):
             continue
         seen["ms:" + at] = ms
         if start:   # after a restart: only remember where the history was
@@ -1269,7 +1338,7 @@ def mirror_new(name: str, status: dict[str, Any], events: list[dict[str, Any]], 
     main = ((status or {}).get("components") or {}).get("main") or {}
     for cap in main.values():
         for at, v in (cap or {}).items():
-            if at in MIRROR_ATTRS and isinstance(v, dict) and v.get("value") is not None and seen.get(at) != v["value"]:
+            if at in attrs and isinstance(v, dict) and v.get("value") is not None and seen.get(at) != v["value"]:
                 seen[at] = v["value"]
                 out.append({"name": name, "attribute": at, "value": v["value"], "unit": v.get("unit") or None,
                             "at": _iso_ms(v.get("timestamp"))})
@@ -1277,20 +1346,25 @@ def mirror_new(name: str, status: dict[str, Any], events: list[dict[str, Any]], 
 
 
 async def mirror_loop() -> None:
+    global CONTROL_WAKE
+    CONTROL_WAKE = asyncio.Event()
     seen: dict[str, dict[str, Any]] = {}
     warned = ""
     await asyncio.sleep(45)
     while True:
         hs = load_config().get("hass") or {}
-        mirror = hs.get("mirror") or {}
+        control = hs.get("control") or {}
+        mirror = {**(hs.get("mirror") or {}), **control}
         if mirror and hs.get("url") and hs.get("token") and STCloud.configured():
             try:
                 loc = (await ST_CLOUD.load())["loc"]["locationId"]
                 for did, name in mirror.items():
                     st = await ST_CLOUD.call("GET", f"/devices/{did}/status") or {}
-                    hist = await ST_CLOUD.call("GET", f"/history/devices?locationId={loc}&deviceId={did}&limit=20") or {}
+                    hist = {} if did in control else await ST_CLOUD.call(
+                        "GET", f"/history/devices?locationId={loc}&deviceId={did}&limit=20") or {}
                     state = dict(seen.get(did) or {})
-                    new = mirror_new(str(name), st, hist.get("items") or [], state)
+                    new = mirror_new(str(name), st, hist.get("items") or [], state,
+                                     CONTROL_ATTRS if did in control else MIRROR_ATTRS)
                     if new:
                         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
                             for ev in new:
@@ -1305,7 +1379,12 @@ async def mirror_loop() -> None:
                 if msg != warned:
                     warned = msg
                     log.info("[mirror] %s", msg)
-        await asyncio.sleep(MIRROR_EVERY)
+        try:   # sooner after a command, so Home Assistant sees the result
+            await asyncio.wait_for(CONTROL_WAKE.wait(), timeout=MIRROR_EVERY)
+            CONTROL_WAKE.clear()
+            await asyncio.sleep(4)
+        except asyncio.TimeoutError:
+            pass
 
 
 # ---------------------------------------------------------------- Proxmox notifications (webhook -> one device)
@@ -11331,7 +11410,7 @@ async def claude_start() -> None:
             await asyncio.sleep(12 * 3600)
 
     for name, coro in (("st login", keep_st_login()), ("new devices", new_devices_loop()), ("history", history_loop()),
-                       ("mirror to Home Assistant", mirror_loop()),
+                       ("mirror to Home Assistant", mirror_loop()), ("control from Home Assistant", control_loop()),
                        ("heat plan", heatplan_loop()), ("weather boost", wb_loop())):
         task = asyncio.create_task(coro, name=name)
         BACKGROUND.append(task)                               # the event loop itself only keeps a weak reference
