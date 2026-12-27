@@ -54,3 +54,41 @@ def test_create_params():
                 {"vendor": "local:snippets/x.sh"}, {"ip": "192.168.20.1/24"}):
         with pytest.raises(ValueError):
             sb.pve_create_params({**ok, **bad})
+
+
+def test_disk_checks(monkeypatch):
+    monkeypatch.setattr(sb, "load_config", lambda: {"claude": {"admin": {"proxmox": {"node": "Stoeck"}}}})
+    assert "pve_disk" in sb.ADMIN_NAMES
+    for bad in ({"vmid": 103, "disk": "scsi0; rm"}, {"vmid": 103, "action": "shrink"}, {"vmid": 103, "disk": "efidisk0"}):
+        with pytest.raises(ValueError):
+            asyncio.run(sb.admin_pve_disk(bad))
+
+
+def test_disk_grow(monkeypatch):
+    monkeypatch.setattr(sb, "load_config", lambda: {"claude": {"admin": {"proxmox": {"node": "Stoeck"}}}})
+    calls = []
+    state = {"size": "80G"}
+
+    async def fake(method, path, data=None, timeout=60):
+        calls.append((method, path, data))
+        if path.endswith("/config"):
+            return {"scsi0": f"local-lvm:vm-103-disk-1,discard=on,size={state['size']}", "ide2": "local:cloudinit,media=cdrom"}
+        if "/storage/" in path:
+            return {"avail": 100 * 1073741824}
+        if path.endswith("/resize"):
+            state["size"] = "120G"
+            return None
+        raise AssertionError(path)
+    monkeypatch.setattr(sb, "pve_call", fake)
+    info = asyncio.run(sb.admin_pve_disk({"vmid": 103}))
+    assert info["size_gb"] == 80 and info["storage"] == "local-lvm" and info["storage_free_gb"] == 100
+    for bad in (0, 201, "x"):
+        with pytest.raises(ValueError):
+            asyncio.run(sb.admin_pve_disk({"vmid": 103, "action": "grow", "grow_gb": bad}))
+    with pytest.raises(RuntimeError, match="not enough room"):
+        asyncio.run(sb.admin_pve_disk({"vmid": 103, "action": "grow", "grow_gb": 95}))
+    r = asyncio.run(sb.admin_pve_disk({"vmid": 103, "action": "grow", "grow_gb": 40}))
+    assert ("PUT", "/nodes/Stoeck/qemu/103/resize", {"disk": "scsi0", "size": "+40G"}) in calls
+    assert "size=120G" in r["now"]
+    with pytest.raises(ValueError):
+        asyncio.run(sb.admin_pve_disk({"vmid": 103, "disk": "ide2"}))

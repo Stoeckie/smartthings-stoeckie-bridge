@@ -90,7 +90,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
-VERSION = "2026-12-22i"
+VERSION = "2026-12-27a"
 HERE = Path(__file__).resolve().parent
 # Data folder: next to the script on Windows, /data in the Docker image (STBRIDGE_DATA)
 DATA = Path(os.environ.get("STBRIDGE_DATA") or HERE)
@@ -10621,6 +10621,48 @@ async def admin_pve_snapshot(a: dict[str, Any]) -> dict[str, Any]:
     raise ValueError("action: list or create (rollback and delete only by the owner in Proxmox)")
 
 
+# pve_disk: show a VM disk with the free space of its storage, or make it bigger. Only growing: Proxmox cannot shrink
+# a disk, and the tool refuses anything else. The partition and file system inside the VM are grown afterwards
+# (for example growpart and resize2fs through pve_exec).
+PVE_DISK_OK = re.compile(r"(scsi|virtio|sata|ide)\d{1,2}")
+
+
+async def admin_pve_disk(a: dict[str, Any]) -> dict[str, Any]:
+    vmid, node = pve_vmid(a), pve_node()
+    disk = str(a.get("disk") or "scsi0")
+    if not PVE_DISK_OK.fullmatch(disk):
+        raise ValueError("disk: e.g. scsi0, virtio0, sata0")
+    act = str(a.get("action") or "info")
+    if act not in ("info", "grow"):
+        raise ValueError("action: info or grow (a disk can only grow)")
+    cfg = await pve_call("GET", f"/nodes/{node}/qemu/{vmid}/config") or {}
+    line = str(cfg.get(disk) or "")
+    if not line or "media=cdrom" in line:
+        raise ValueError(f"VM {vmid} has no disk {disk}")
+    storage = line.split(":", 1)[0]
+    m = re.search(r"(?:^|,)size=(\d+(?:\.\d+)?)([KMGT]?)", line)
+    unit = {"": 1 / 1073741824, "K": 1 / 1048576, "M": 1 / 1024, "G": 1, "T": 1024}
+    size_gb = round(float(m.group(1)) * unit[m.group(2)], 1) if m else None
+    st = await pve_call("GET", f"/nodes/{node}/storage/{storage}/status") or {}
+    free_gb = round(int(st.get("avail") or 0) / 1073741824, 1)
+    info = {"vmid": vmid, "disk": disk, "storage": storage, "size_gb": size_gb, "storage_free_gb": free_gb}
+    if act == "info":
+        return info
+    try:
+        gb = int(a.get("grow_gb"))
+    except (TypeError, ValueError):
+        raise ValueError("grow_gb: whole GB to add, 1 to 200") from None
+    if not 1 <= gb <= 200:
+        raise ValueError("grow_gb: whole GB to add, 1 to 200")
+    if free_gb - gb < 10:
+        raise RuntimeError(f"not enough room on {storage}: {free_gb} GB free, at least 10 GB must stay free")
+    await pve_call("PUT", f"/nodes/{node}/qemu/{vmid}/resize", {"disk": disk, "size": f"+{gb}G"}, timeout=300)
+    log.info("[admin] pve_disk vm %s %s +%d GB", vmid, disk, gb)
+    cfg = await pve_call("GET", f"/nodes/{node}/qemu/{vmid}/config") or {}
+    return {**info, "grown_gb": gb, "now": str(cfg.get(disk) or ""),
+            "next": "grow the partition and file system inside the VM, e.g. growpart /dev/sda 1 && resize2fs /dev/sda1"}
+
+
 # pve_usb: see the USB devices of the Proxmox host and pass one through to a VM (radio sticks for Home Assistant).
 # Proxmox only lets root give a raw host USB device to a VM; other users go through a USB resource mapping
 # (Datacenter, Resource Mappings), so attach makes (or reuses) a mapping per vendor:product and adds usbN=mapping=..
@@ -10948,6 +10990,11 @@ ADMIN_TOOLS = [
      "description) or take it off (action detach). Uses a Proxmox USB resource mapping per device.",
      "inputSchema": {"type": "object", "properties": {"action": {"type": "string"}, "vmid": {"type": "number"},
                      "usb": {"type": "string"}, "description": {"type": "string"}}}},
+    {"name": "pve_disk", "description": "Admin: a VM disk with the free space of its storage (action info, default), "
+     "or make it bigger (action grow, grow_gb 1..200; at least 10 GB must stay free on the storage). Disks only "
+     "grow, never shrink. Afterwards grow the partition and file system inside the VM with pve_exec.",
+     "inputSchema": {"type": "object", "properties": {"vmid": {"type": "number"}, "disk": {"type": "string"},
+                     "action": {"type": "string"}, "grow_gb": {"type": "number"}}, "required": ["vmid"]}},
     {"name": "pve_snapshot", "description": "Admin: list the snapshots of a Proxmox VM, or create one before a "
      "change (vmid, action list|create, name, description). Rollback and delete are left to the owner.",
      "inputSchema": {"type": "object", "properties": {"vmid": {"type": "number"}, "action": {"type": "string"},
@@ -11051,6 +11098,8 @@ async def admin_tool(name: str, a: dict) -> Any:
         return await admin_pve_power(a)
     if name == "pve_snapshot":
         return await admin_pve_snapshot(a)
+    if name == "pve_disk":
+        return await admin_pve_disk(a)
     if name == "pve_usb":
         return await admin_pve_usb(a)
     if name == "pve_tasks":
